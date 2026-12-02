@@ -217,8 +217,8 @@ func (r *ResourceQuotaReconciler) handleActivePR(ctx context.Context, req ctrl.R
 			return ctrl.Result{}, err
 		}
 
-		// Requeue immediately to start fresh (check cooldown, etc.)
-		return ctrl.Result{Requeue: true}, nil
+		// Requeue almost immediately to start fresh (check cooldown, etc.)
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
 	if state.PRDirection == git.DirectionShrink {
@@ -241,7 +241,7 @@ func (r *ResourceQuotaReconciler) handleActivePR(ctx context.Context, req ctrl.R
 				logger.Error(err, "failed to release lock after closing shrink PR")
 				return ctrl.Result{}, err
 			}
-			return ctrl.Result{Requeue: true}, nil
+			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 	}
 
@@ -290,7 +290,7 @@ func (r *ResourceQuotaReconciler) handleActivePR(ctx context.Context, req ctrl.R
 					return ctrl.Result{}, err
 				}
 				logger.Info("PR auto-merged and lock released", "prID", prID)
-				return ctrl.Result{Requeue: true}, nil
+				return ctrl.Result{RequeueAfter: time.Second}, nil
 			}
 		} else {
 			logger.Info("Auto-merge enabled but PR is not ready",
@@ -398,7 +398,7 @@ func (r *ResourceQuotaReconciler) handleNewProposal(
 			return ctrl.Result{}, err
 		}
 		// Requeue so the next pass manages the now-locked PR (status/update/merge).
-		return ctrl.Result{Requeue: true}, nil
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
 	// 1. Detect No-Op
