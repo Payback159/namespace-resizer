@@ -51,7 +51,7 @@ func (p *LogOnlyProvider) UpdatePR(ctx context.Context, prID int, quotaName, nam
 	return nil
 }
 
-func (p *LogOnlyProvider) MergePR(ctx context.Context, prID int, method string) error {
+func (p *LogOnlyProvider) MergePR(ctx context.Context, prID int, headSHA, method string) error {
 	logger := log.FromContext(ctx)
 	logger.Info("GitOps Simulation: Merging PR", "prID", prID, "method", method)
 
@@ -176,7 +176,7 @@ func (p *StatefulLogProvider) FindOpenPR(
 	return 0, "", nil
 }
 
-func (p *StatefulLogProvider) MergePR(ctx context.Context, prID int, method string) error {
+func (p *StatefulLogProvider) MergePR(ctx context.Context, prID int, headSHA, method string) error {
 	logger := log.FromContext(ctx)
 	logger.Info("GitOps Simulation: Merging PR", "prID", prID)
 

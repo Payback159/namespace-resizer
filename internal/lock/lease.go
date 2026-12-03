@@ -2,13 +2,14 @@ package lock
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/util/retry"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -36,11 +37,16 @@ const (
 
 // managedLeaseLabels returns the labels applied to every resizer-managed lease.
 func managedLeaseLabels(targetNS, quotaName string) map[string]string {
-	return map[string]string{
+	labels := map[string]string{
 		labelTargetNS:  targetNS,
-		labelQuota:     quotaName,
 		labelManagedBy: managedByValue,
 	}
+	// A quota name may be up to 253 characters, a label value only 63; an
+	// over-long value would make every Create of this lease fail.
+	if len(validation.IsValidLabelValue(quotaName)) == 0 {
+		labels[labelQuota] = quotaName
+	}
+	return labels
 }
 
 type LeaseLocker struct {
@@ -51,60 +57,42 @@ func NewLeaseLocker(c client.Client) *LeaseLocker {
 	return &LeaseLocker{client: c}
 }
 
+// getLeaseName returns the name of the persistent state lease for a quota.
+// A namespace name cannot contain ".", so the first "." unambiguously ends
+// it — unlike the legacy "-" separator, under which namespace "team-a" quota
+// "compute" and namespace "team" quota "a-compute" shared one lease. Names
+// beyond the 253-character limit fall back to a hash.
 func (l *LeaseLocker) getLeaseName(targetNS, quotaName string) string {
-	// Using "state-" prefix as per architecture doc for persistent leases
+	name := "state-" + targetNS + "." + quotaName
+	if len(name) <= validation.DNS1123SubdomainMaxLength {
+		return name
+	}
+	sum := sha256.Sum256([]byte(targetNS + "/" + quotaName))
+	return "state-" + hex.EncodeToString(sum[:16])
+}
+
+// legacyLeaseName is the name leases had before getLeaseName became
+// collision-free. It is only ever read, to carry existing state over.
+func legacyLeaseName(targetNS, quotaName string) string {
 	return fmt.Sprintf("state-%s-%s", targetNS, quotaName)
 }
 
-func (l *LeaseLocker) AcquireLock(ctx context.Context, targetNS, quotaName string, prID int) error {
-	leaseName := l.getLeaseName(targetNS, quotaName)
-	identity := fmt.Sprintf("pr-%d", prID)
-
-	// The lease is a read-modify-write resource, so a concurrent writer (GC,
-	// controller restart, or a brief leader-election overlap) can change the
-	// object between our Get and Create/Update. Retry on conflicts so the
-	// acquisition is robust instead of bubbling a transient error up to the
-	// reconcile loop (which could otherwise lead to a duplicate PR).
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var lease coordinationv1.Lease
-		err := l.client.Get(ctx, client.ObjectKey{Name: leaseName, Namespace: ControllerNamespace}, &lease)
-
+// getLegacyLease returns the pre-migration lease of this quota, or nil if
+// there is none. A legacy lease is only trusted when its labels name exactly
+// this namespace and quota: its name alone may belong to a colliding pair.
+func (l *LeaseLocker) getLegacyLease(ctx context.Context, targetNS, quotaName string) (*coordinationv1.Lease, error) {
+	var lease coordinationv1.Lease
+	key := client.ObjectKey{Name: legacyLeaseName(targetNS, quotaName), Namespace: ControllerNamespace}
+	if err := l.client.Get(ctx, key, &lease); err != nil {
 		if errors.IsNotFound(err) {
-			newLease := coordinationv1.Lease{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      leaseName,
-					Namespace: ControllerNamespace,
-					Labels:    managedLeaseLabels(targetNS, quotaName),
-				},
-				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity: &identity,
-					AcquireTime:    &metav1.MicroTime{Time: metav1.Now().Time},
-				},
-			}
-			createErr := l.client.Create(ctx, &newLease)
-			if errors.IsAlreadyExists(createErr) {
-				// Another writer created the lease between our Get and Create.
-				// Convert to a conflict so RetryOnConflict re-reads and retries.
-				return errors.NewConflict(
-					schema.GroupResource{Group: coordinationv1.GroupName, Resource: "leases"},
-					leaseName, createErr)
-			}
-			return createErr
-		} else if err != nil {
-			return err
+			return nil, nil
 		}
-
-		// Lease exists. If it is already held by a different PR, this is a real
-		// conflict (not retryable) and the caller should back off.
-		if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != identity {
-			return fmt.Errorf("lease is already locked by %s", *lease.Spec.HolderIdentity)
-		}
-
-		// Not locked, or already held by us (idempotent) -> acquire/refresh.
-		lease.Spec.HolderIdentity = &identity
-		lease.Spec.AcquireTime = &metav1.MicroTime{Time: metav1.Now().Time}
-		return l.client.Update(ctx, &lease)
-	})
+		return nil, err
+	}
+	if lease.Labels[labelTargetNS] != targetNS || lease.Labels[labelQuota] != quotaName {
+		return nil, nil
+	}
+	return &lease, nil
 }
 
 // ensureLeaseExists creates the persistent lease if it does not already exist.
@@ -125,8 +113,26 @@ func (l *LeaseLocker) ensureLeaseExists(ctx context.Context, leaseName, targetNS
 			Labels:    managedLeaseLabels(targetNS, quotaName),
 		},
 	}
-	if err := l.client.Create(ctx, &lease); err != nil && !errors.IsAlreadyExists(err) {
+	// Carry over the state of a pre-migration lease, so PR lock, cooldowns
+	// and observation window survive the rename.
+	legacy, err := l.getLegacyLease(ctx, targetNS, quotaName)
+	if err != nil {
 		return err
+	}
+	if legacy != nil {
+		lease.Annotations = legacy.Annotations
+		lease.Spec.HolderIdentity = legacy.Spec.HolderIdentity
+	}
+	if err := l.client.Create(ctx, &lease); err != nil {
+		if errors.IsAlreadyExists(err) {
+			return nil
+		}
+		return err
+	}
+	if legacy != nil {
+		if err := l.client.Delete(ctx, legacy); err != nil && !errors.IsNotFound(err) {
+			return err
+		}
 	}
 	return nil
 }

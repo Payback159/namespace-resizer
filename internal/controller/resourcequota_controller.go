@@ -42,6 +42,8 @@ import (
 // ResourceQuotaReconciler reconciles a ResourceQuota object
 type ResourceQuotaReconciler struct {
 	client.Client
+	// APIReader reads uncached (see isObjectAlive). Nil falls back to Client.
+	APIReader       client.Reader
 	Scheme          *runtime.Scheme
 	Recorder        record.EventRecorder
 	GitProvider     git.Provider
@@ -269,7 +271,7 @@ func (r *ResourceQuotaReconciler) handleActivePR(ctx context.Context, req ctrl.R
 
 		if canAttemptMerge {
 			logger.Info("Auto-merging PR", "prID", prID, "state", status.MergeableState, "checks", status.ChecksState, "checksCount", status.ChecksTotalCount)
-			if err := r.GitProvider.MergePR(ctx, prID, "squash"); err != nil {
+			if err := r.GitProvider.MergePR(ctx, prID, status.HeadSHA, "squash"); err != nil {
 				logger.Error(err, "failed to auto-merge PR")
 			} else {
 				// The merge succeeded, so we release the lock and record the
@@ -511,12 +513,13 @@ func (r *ResourceQuotaReconciler) collectDeficits(
 		if evt.Type != corev1.EventTypeWarning || evt.Reason != reasonFailedCreate {
 			continue
 		}
-		if !strings.Contains(evt.Message, "exceeded quota") ||
-			!strings.Contains(evt.Message, quota.Name) {
+		// An exact match: a substring check let quota "compute" count the
+		// shortages of "compute-large" as its own.
+		if quotaNameFromMessage(evt.Message) != quota.Name {
 			continue
 		}
 
-		resName, reqQty, err := sizing.ParseEventMessage(evt.Message)
+		requested, err := sizing.ParseEventMessage(evt.Message)
 		if err != nil {
 			logger.Error(err, "Failed to parse event message", "message", evt.Message)
 			continue
@@ -525,13 +528,19 @@ func (r *ResourceQuotaReconciler) collectDeficits(
 			continue
 		}
 
-		key, workloadDeficits := r.calculateWorkloadDeficit(ctx, evt, resName, reqQty)
-		for rName, value := range workloadDeficits {
-			if _, ok := perWorkload[rName]; !ok {
-				perWorkload[rName] = make(map[string]int64)
-			}
-			if value > perWorkload[rName][key] {
-				perWorkload[rName][key] = value
+		// One event can name several exceeded resources. Each is fed in on
+		// its own; the per-workload maximum below keeps the smart
+		// calculation, which yields the same map for every one of them,
+		// from being counted more than once.
+		for resName, reqQty := range requested {
+			key, workloadDeficits := r.calculateWorkloadDeficit(ctx, evt, resName, reqQty)
+			for rName, value := range workloadDeficits {
+				if _, ok := perWorkload[rName]; !ok {
+					perWorkload[rName] = make(map[string]int64)
+				}
+				if value > perWorkload[rName][key] {
+					perWorkload[rName][key] = value
+				}
 			}
 		}
 	}
@@ -563,12 +572,14 @@ func resolveQuotaKey(
 	}
 
 	candidates := map[corev1.ResourceName]corev1.ResourceName{
-		corev1.ResourceCPU:             corev1.ResourceRequestsCPU,
-		corev1.ResourceMemory:          corev1.ResourceRequestsMemory,
-		corev1.ResourceStorage:         corev1.ResourceRequestsStorage,
-		corev1.ResourceRequestsCPU:     corev1.ResourceCPU,
-		corev1.ResourceRequestsMemory:  corev1.ResourceMemory,
-		corev1.ResourceRequestsStorage: corev1.ResourceStorage,
+		corev1.ResourceCPU:                      corev1.ResourceRequestsCPU,
+		corev1.ResourceMemory:                   corev1.ResourceRequestsMemory,
+		corev1.ResourceStorage:                  corev1.ResourceRequestsStorage,
+		corev1.ResourceRequestsCPU:              corev1.ResourceCPU,
+		corev1.ResourceRequestsMemory:           corev1.ResourceMemory,
+		corev1.ResourceRequestsStorage:          corev1.ResourceStorage,
+		corev1.ResourceEphemeralStorage:         corev1.ResourceRequestsEphemeralStorage,
+		corev1.ResourceRequestsEphemeralStorage: corev1.ResourceEphemeralStorage,
 	}
 	if alt, ok := candidates[res]; ok {
 		if _, ok := quota.Status.Hard[alt]; ok {

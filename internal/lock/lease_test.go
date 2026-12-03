@@ -30,8 +30,8 @@ func TestLeaseLocker_Locking(t *testing.T) {
 	quota := testQuotaName
 	prID := 123
 
-	// 1. Test AcquireLock
-	err := locker.AcquireLock(ctx, ns, quota, prID)
+	// 1. Take the lock
+	err := locker.MutateState(ctx, ns, quota, func(s *State) { s.PRID = prID })
 	g.Expect(err).ToNot(HaveOccurred())
 
 	// 2. Verify the lock is held
@@ -51,7 +51,7 @@ func TestLeaseLocker_Locking(t *testing.T) {
 	g.Expect(state.PRID).To(Equal(0))
 
 	// 5. Verify Lease still exists (Persistent Lease)
-	leaseName := "state-" + ns + "-" + quota
+	leaseName := locker.getLeaseName(ns, quota)
 	var lease coordinationv1.Lease
 	err = fakeClient.Get(ctx, client.ObjectKey{Name: leaseName, Namespace: ControllerNamespace}, &lease)
 	g.Expect(err).ToNot(HaveOccurred())

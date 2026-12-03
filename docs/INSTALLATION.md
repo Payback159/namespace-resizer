@@ -44,7 +44,7 @@ mandatory, because a lower bound without a resource to bound makes no sense.
 
 | Annotation                            | Description                                                                                    | Default              | Example         |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------ | --------------------- | ---------------- |
-| `resizer.io/enabled`                  | Enables/disables the controller for this namespace                                              | `true`                | `"false"`        |
+| `resizer.io/enabled`                  | Opt-out for this namespace; like `shrink-enabled`, any value other than `"true"` counts as `"false"` | `true`                | `"false"`        |
 | `resizer.io/<resource>-headroom` or `resizer.io/headroom` | Buffer above observed demand, as a fraction or a percentage                  | `0.25`                | `"0.4"`, `"40%"` |
 | `resizer.io/tolerance`                | Tolerance band around the target; nothing happens inside it                                     | `0.15`                | `"0.1"`          |
 | `resizer.io/<resource>-min`           | Hard lower bound for a resource (Quantity); a shrink never goes below it                        | – (no minimum)        | `"2"`            |
@@ -55,6 +55,12 @@ mandatory, because a lower bound without a resource to bound makes no sense.
 | `resizer.io/cooldown-minutes`         | Wait after a grow before raising again                                                          | `60`                  | `"120"`          |
 | `resizer.io/shrink-enabled`           | Opt-out: switches shrinking off for this namespace (see the note below)                         | `true`                | `"false"`        |
 | `resizer.io/auto-merge`               | Overrides the global auto-merge behaviour for this namespace (applies to grow PRs only)         | global setting        | `"false"`        |
+
+**Valid ranges.** Values outside these ranges are rejected (the default stays
+in effect, plus a `PolicyAnnotationRejected` Warning event on the quota):
+headroom and increment 0–10 (0–1000 %), threshold 10–100, `window-days`
+1–365, `shrink-cooldown-days` 0–3650, `shrink-pr-ttl-days` 1–3650,
+`cooldown-minutes` 0–5256000 (ten years), `<resource>-min` non-negative.
 
 **`resizer.io/shrink-enabled` is an opt-out, not an opt-in.** Shrinking only
 happens when *both* hold: the global `--enable-shrink` flag is set (default

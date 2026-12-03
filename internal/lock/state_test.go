@@ -86,7 +86,7 @@ func TestMutateState_ClearingPRIDReleasesTheLock(t *testing.T) {
 	// Verify that the pr-direction annotation key is actually deleted, not just empty.
 	var lease coordinationv1.Lease
 	key := client.ObjectKey{
-		Name:      "state-" + testNamespace + "-" + testQuotaName,
+		Name:      locker.getLeaseName(testNamespace, testQuotaName),
 		Namespace: ControllerNamespace,
 	}
 	g.Expect(c.Get(ctx, key, &lease)).To(Succeed())
@@ -126,7 +126,7 @@ func TestGetState_ParsesNonUTCOffsetStamp(t *testing.T) {
 
 	lease := &coordinationv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "state-" + testNamespace + "-" + testQuotaName,
+			Name:      locker.getLeaseName(testNamespace, testQuotaName),
 			Namespace: ControllerNamespace,
 			Annotations: map[string]string{
 				AnnotationLastModified: written.Format(time.RFC3339),

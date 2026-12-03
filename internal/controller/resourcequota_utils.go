@@ -22,8 +22,9 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,6 +43,17 @@ const (
 	kindPod            = "Pod"
 )
 
+// quotaNameFromMessage extracts the quota name from an admission message such
+// as "... exceeded quota: my-quota, requested: ...", or "" if there is none.
+func quotaNameFromMessage(message string) string {
+	_, rest, ok := strings.Cut(message, "exceeded quota: ")
+	if !ok {
+		return ""
+	}
+	name, _, _ := strings.Cut(rest, ",")
+	return strings.TrimSpace(name)
+}
+
 func (r *ResourceQuotaReconciler) mapEventToQuota(ctx context.Context, obj client.Object) []reconcile.Request {
 	evt, ok := obj.(*corev1.Event)
 	if !ok {
@@ -53,49 +65,7 @@ func (r *ResourceQuotaReconciler) mapEventToQuota(ctx context.Context, obj clien
 		return nil
 	}
 
-	// Check if message contains "exceeded quota"
-	if !strings.Contains(evt.Message, "exceeded quota") {
-		return nil
-	}
-
-	// Extract quota name
-	// Message format: "exceeded quota: <quota-name>, ..."
-	// We can split by ": "
-	parts := strings.Split(evt.Message, ": ")
-	if len(parts) < 2 {
-		return nil
-	}
-
-	// "exceeded quota" is likely one of the parts, followed by the name
-	// Example: "Forbidden: exceeded quota: my-quota, ..."
-	// Or "exceeded quota: my-quota"
-
-	// Let's look for the part starting with "exceeded quota"
-	var quotaName string
-	for _, part := range parts {
-		if strings.Contains(part, "exceeded quota") {
-			// The next part might be the quota name, or it's in this part?
-			// Usually "exceeded quota: my-quota" -> part 1: "exceeded quota", part 2: "my-quota, requested..."
-
-			// Actually strings.Split(": ") might be tricky.
-			// Let's use a simpler approach.
-
-			idx := strings.Index(evt.Message, "exceeded quota: ")
-			if idx != -1 {
-				rest := evt.Message[idx+len("exceeded quota: "):]
-				// "my-quota, requested: ..."
-				// Take until comma or end
-				commaIdx := strings.Index(rest, ",")
-				if commaIdx != -1 {
-					quotaName = rest[:commaIdx]
-				} else {
-					quotaName = rest
-				}
-			}
-			break
-		}
-	}
-
+	quotaName := quotaNameFromMessage(evt.Message)
 	if quotaName == "" {
 		return nil
 	}
@@ -211,22 +181,35 @@ func (r *ResourceQuotaReconciler) calculateWorkloadDeficit(ctx context.Context, 
 	return key, deficits
 }
 
+// isObjectAlive reports whether the object an event refers to still exists.
+//
+// It reads metadata only, uncached through APIReader: the cached client
+// would start an informer for every kind an event names, and for a kind the
+// controller has no RBAC for (a CRD owner such as an Argo Rollout) that
+// informer never syncs and the reconcile hangs until its context expires.
+// Only NotFound counts as gone; any other error keeps the shortage, since
+// dropping a real shortage is the costlier mistake.
 func (r *ResourceQuotaReconciler) isObjectAlive(ctx context.Context, ref corev1.ObjectReference, namespace string) bool {
 	logger := log.FromContext(ctx)
-	// Construct Unstructured object to query API
-	u := &unstructured.Unstructured{}
 	gv, err := schema.ParseGroupVersion(ref.APIVersion)
 	if err != nil {
 		logger.Error(err, "Failed to parse GroupVersion", "apiVersion", ref.APIVersion)
-		// Fallback: try to guess or just fail safe (assume not alive if we can't parse)
-		// But APIVersion should be valid in Event.
 		return false
 	}
-	u.SetGroupVersionKind(gv.WithKind(ref.Kind))
+	obj := &metav1.PartialObjectMetadata{}
+	obj.SetGroupVersionKind(gv.WithKind(ref.Kind))
 
-	key := types.NamespacedName{Name: ref.Name, Namespace: namespace}
-	if err := r.Get(ctx, key, u); err != nil {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	err = reader.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: namespace}, obj)
+	if apierrors.IsNotFound(err) {
 		return false
+	}
+	if err != nil {
+		logger.V(1).Info("Could not check whether event object exists; keeping it",
+			"kind", ref.Kind, "name", ref.Name, "error", err.Error())
 	}
 	return true
 }

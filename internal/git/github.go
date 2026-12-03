@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
+	"strconv"
 	"strings"
 	"text/template"
 	"time"
@@ -28,6 +30,8 @@ const (
 	MergeableStateBlocked = "blocked"
 	// ChecksStateSuccess is the GitHub combined commit status "success" state.
 	ChecksStateSuccess = "success"
+	ChecksStatePending = "pending"
+	ChecksStateFailure = "failure"
 )
 
 // Pull request directions. They are persisted as a GitHub label so an
@@ -42,7 +46,9 @@ const (
 
 type Provider interface {
 	GetPRStatus(ctx context.Context, prID int) (*PRStatus, error)
-	MergePR(ctx context.Context, prID int, method string) error
+	// MergePR merges the pull request only if its head is still headSHA, so a
+	// commit pushed after the status check cannot be merged unchecked.
+	MergePR(ctx context.Context, prID int, headSHA, method string) error
 	CreatePR(ctx context.Context, quotaName, namespace, direction string,
 		annotations map[string]string,
 		newLimits map[corev1.ResourceName]resource.Quantity) (int, error)
@@ -50,7 +56,8 @@ type Provider interface {
 		annotations map[string]string,
 		newLimits map[corev1.ResourceName]resource.Quantity) error
 	// FindOpenPR returns the number and the direction of an existing open PR
-	// managed by the resizer, or 0 and an empty direction if none exists.
+	// that this cluster's resizer opened for namespace/quota, or 0 and an
+	// empty direction if none exists.
 	FindOpenPR(ctx context.Context, namespace, quotaName string) (int, string, error)
 	// ClosePR posts comment on the pull request and then closes it without
 	// merging.
@@ -67,6 +74,8 @@ type PRStatus struct {
 	// CreatedAt is when the pull request was opened. The shrink TTL is
 	// measured against it.
 	CreatedAt time.Time
+	// HeadSHA is the commit the status above was computed for.
+	HeadSHA string
 }
 
 type GitHubProvider struct {
@@ -116,8 +125,17 @@ func NewGitHubAppProvider(appID, installationID int64, privateKey []byte, owner,
 
 func (g *GitHubProvider) resolvePath(namespace string, annotations map[string]string) (string, error) {
 	// 1. Check Annotation Override
+	//
+	// Whoever may annotate the namespace decides where the controller
+	// commits, so the path must at least stay a plain relative repository
+	// path. It can still point at any directory in the repository, other
+	// clusters' included: restrict who may annotate namespaces accordingly.
 	if val, ok := annotations["resizer.io/git-path"]; ok {
-		return val, nil
+		clean := path.Clean(val)
+		if val == "" || path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
+			return "", fmt.Errorf("invalid resizer.io/git-path %q: must be a relative path inside the repository", val)
+		}
+		return clean, nil
 	}
 
 	// 2. Use Template
@@ -144,18 +162,23 @@ func (g *GitHubProvider) GetPRStatus(ctx context.Context, prID int) (*PRStatus, 
 
 	var checksState string
 	var checksTotalCount int
-	if pr.Head != nil && pr.Head.SHA != nil {
-		status, _, err := g.client.Repositories.GetCombinedStatus(ctx, g.owner, g.repo, *pr.Head.SHA, nil)
+	if sha := pr.GetHead().GetSHA(); sha != "" {
+		status, _, err := g.client.Repositories.GetCombinedStatus(ctx, g.owner, g.repo, sha, nil)
 		if err != nil {
 			// Do not silently swallow this error: a failed status lookup would leave
 			// checksTotalCount at 0, which the auto-merge logic interprets as "no CI"
 			// and could bypass required checks. Surface it so the caller can retry.
 			return nil, fmt.Errorf("failed to get combined status for PR %d: %w", prID, err)
 		}
-		checksState = status.GetState()
-		if status.TotalCount != nil {
-			checksTotalCount = *status.TotalCount
+		// GitHub Actions and other GitHub Apps report check runs, which the
+		// combined status does not include. Without them an Actions-only
+		// repository looks like one with no CI at all.
+		runs, err := g.listCheckRuns(ctx, sha)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list check runs for PR %d: %w", prID, err)
 		}
+		checksTotalCount = status.GetTotalCount() + len(runs)
+		checksState = combineChecks(status, runs)
 	}
 
 	return &PRStatus{
@@ -166,15 +189,65 @@ func (g *GitHubProvider) GetPRStatus(ctx context.Context, prID int) (*PRStatus, 
 		ChecksState:      checksState,
 		ChecksTotalCount: checksTotalCount,
 		CreatedAt:        pr.GetCreatedAt().Time,
+		HeadSHA:          pr.GetHead().GetSHA(),
 	}, nil
 }
 
-func (g *GitHubProvider) MergePR(ctx context.Context, prID int, method string) error {
+func (g *GitHubProvider) listCheckRuns(ctx context.Context, sha string) ([]*github.CheckRun, error) {
+	opts := &github.ListCheckRunsOptions{ListOptions: github.ListOptions{PerPage: 100}}
+	var all []*github.CheckRun
+	for {
+		res, resp, err := g.client.Checks.ListCheckRunsForRef(ctx, g.owner, g.repo, sha, opts)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, res.CheckRuns...)
+		if resp.NextPage == 0 {
+			return all, nil
+		}
+		opts.Page = resp.NextPage
+	}
+}
+
+// combineChecks folds commit statuses and check runs into one state:
+// failure beats pending beats success. It returns "" when there is no CI.
+func combineChecks(status *github.CombinedStatus, runs []*github.CheckRun) string {
+	state := ""
+	if status.GetTotalCount() > 0 {
+		state = status.GetState() // success, pending, failure or error
+		if state == "error" {
+			state = ChecksStateFailure
+		}
+	}
+	for _, run := range runs {
+		switch {
+		case run.GetStatus() != "completed":
+			if state != ChecksStateFailure {
+				state = ChecksStatePending
+			}
+		case run.GetConclusion() == ChecksStateSuccess || run.GetConclusion() == "neutral" ||
+			run.GetConclusion() == "skipped":
+			if state == "" {
+				state = ChecksStateSuccess
+			}
+		default:
+			state = ChecksStateFailure
+		}
+	}
+	return state
+}
+
+func (g *GitHubProvider) MergePR(ctx context.Context, prID int, headSHA, method string) error {
+	if headSHA == "" {
+		// Without a SHA GitHub merges whatever the head is now.
+		return fmt.Errorf("refusing to merge PR %d without a head SHA", prID)
+	}
 	if method == "" {
 		method = "squash"
 	}
 	_, _, err := g.client.PullRequests.Merge(ctx, g.owner, g.repo, prID, "Auto-merge by Namespace Resizer", &github.PullRequestOptions{
 		MergeMethod: method,
+		SHA:         headSHA,
 	})
 	return err
 }
@@ -190,54 +263,60 @@ func (g *GitHubProvider) CreatePR(ctx context.Context, quotaName, namespace, dir
 		return 0, fmt.Errorf("failed to get base ref: %w", err)
 	}
 
-	// 2. Create new branch
-	//
-	// The branch name carries the direction. It is created atomically with the
-	// pull request (this same call), so unlike the direction label — a
-	// separate API call that can fail on its own — it can never end up
-	// out of sync with what the pull request actually does. See
-	// FindOpenPR and directionFromLabels for how the label still serves as
-	// the fallback for pull requests opened before this encoding existed.
-	//
-	// The segments are joined with "/", not "-": the legacy shape
-	// (resize/<namespace>-<quota>-<timestamp>) already used "-" as its
-	// separator, so a namespace or quota name that happens to start with
-	// "grow-" or "shrink-" can make a legacy branch byte-identical to a
-	// new-shape one for a *different* namespace/quota pair (namespace
-	// "shrink-team" legacy vs. namespace "team" new-shape shrink both
-	// produce "resize/shrink-team-...-<ts>"). Kubernetes object names cannot
-	// contain "/", so that collision is structurally impossible once "/"
-	// separates the new shape's segments.
-	branchName := fmt.Sprintf("resize/%s/%s/%s/%d", direction, namespace, quotaName, time.Now().Unix())
-	newRef := github.CreateRef{
-		Ref: "refs/heads/" + branchName,
-		SHA: baseRef.Object.GetSHA(),
-	}
-	_, _, err = g.client.Git.CreateRef(ctx, g.owner, g.repo, newRef)
-	if err != nil {
-		return 0, fmt.Errorf("failed to create branch: %w", err)
-	}
+	baseSHA := baseRef.Object.GetSHA()
 
-	// 3. Find the file
+	// 2. Find the file and compute the change on the base commit, before
+	// any branch exists: a missing file is retried every minute, and doing
+	// this after creating the branch left one dead branch behind per retry.
 	basePath, err := g.resolvePath(namespace, annotations)
 	if err != nil {
 		return 0, fmt.Errorf("failed to resolve path: %w", err)
 	}
-
-	targetFile, fileContent, err := g.findQuotaFile(ctx, basePath, branchName, quotaName)
+	targetFile, fileContent, err := g.findQuotaFile(ctx, basePath, baseSHA, namespace, quotaName)
 	if err != nil {
 		return 0, fmt.Errorf("failed to find quota file in %s: %w", basePath, err)
 	}
-
 	content, err := fileContent.GetContent()
 	if err != nil {
 		return 0, err
 	}
+	newContent := applyChangesToYaml(content, namespace, quotaName, newLimits)
+	if newContent == content {
+		return 0, fmt.Errorf("quota %s in %s: no editable spec.hard found", quotaName, targetFile)
+	}
 
-	// 4. Apply changes to content
-	newContent := applyChangesToYaml(content, newLimits)
+	// 3. Create new branch
+	//
+	// The branch name carries cluster and direction. It is created atomically
+	// with the pull request (this same call), so unlike a label — a separate
+	// API call that can fail on its own, and is capped at 50 characters — it
+	// can never drift from what the pull request actually does. The cluster
+	// segment is what keeps several clusters that share one repository from
+	// adopting each other's pull requests (see FindOpenPR). Kubernetes object
+	// names and the validated cluster name cannot contain "/", so the
+	// segments cannot run into each other.
+	branchName := g.branchPrefix(direction, namespace, quotaName) +
+		strconv.FormatInt(time.Now().Unix(), 10)
+	newRef := github.CreateRef{
+		Ref: "refs/heads/" + branchName,
+		SHA: baseSHA,
+	}
+	if _, _, err := g.client.Git.CreateRef(ctx, g.owner, g.repo, newRef); err != nil {
+		return 0, fmt.Errorf("failed to create branch: %w", err)
+	}
+	// Until the pull request exists, nothing would ever find this branch
+	// again, so any failure from here on removes it.
+	prCreated := false
+	defer func() {
+		if prCreated {
+			return
+		}
+		if _, err := g.client.Git.DeleteRef(ctx, g.owner, g.repo, "refs/heads/"+branchName); err != nil {
+			log.FromContext(ctx).Error(err, "failed to delete branch of failed PR creation", "branch", branchName)
+		}
+	}()
 
-	// 5. Commit changes
+	// 4. Commit changes
 	opts := &github.RepositoryContentFileOptions{
 		Message:   github.Ptr(fmt.Sprintf("chore(%s): resize quota %s", namespace, quotaName)),
 		Content:   []byte(newContent),
@@ -250,16 +329,17 @@ func (g *GitHubProvider) CreatePR(ctx context.Context, quotaName, namespace, dir
 		return 0, fmt.Errorf("failed to commit file: %w", err)
 	}
 
-	// 6. Create PR
-	title := fmt.Sprintf("Resize Quota %s in %s", quotaName, namespace)
+	// 5. Create PR
+	verb := "Resize"
 	if direction == DirectionShrink {
-		title = fmt.Sprintf("Shrink Quota %s in %s", quotaName, namespace)
+		verb = "Shrink"
 	}
+	title := fmt.Sprintf("[%s] %s Quota %s in %s", g.clusterName, verb, quotaName, namespace)
 	newPR := &github.NewPullRequest{
 		Title:               github.Ptr(title),
 		Head:                github.Ptr(branchName),
 		Base:                github.Ptr(repo.GetDefaultBranch()),
-		Body:                github.Ptr(generatePRBody(namespace, quotaName, newLimits)),
+		Body:                github.Ptr(generatePRBody(g.clusterName, namespace, quotaName, direction, newLimits)),
 		MaintainerCanModify: github.Ptr(true),
 	}
 
@@ -267,44 +347,23 @@ func (g *GitHubProvider) CreatePR(ctx context.Context, quotaName, namespace, dir
 	if err != nil {
 		return 0, fmt.Errorf("failed to create PR: %w", err)
 	}
+	prCreated = true
 
-	// 7. Add Labels
+	// 6. Add Labels
 	labels := []string{
 		labelManaged,
 		fmt.Sprintf("resizer/ns:%s", namespace),
 		labelDirectionPrefix + direction,
 	}
 	if err := g.addLabels(ctx, pr.GetNumber(), labels); err != nil {
-		logger := log.FromContext(ctx)
-		if direction != DirectionShrink {
-			// A grow pull request with no label is recovered as grow anyway,
-			// so the only cost is a less precise audit trail.
-			logger.Error(err, "failed to label pull request",
-				"pr", pr.GetNumber(), "direction", direction)
-			return pr.GetNumber(), nil
-		}
-		// An unlabelled shrink is indistinguishable from a grow once this
-		// process forgets it, and grow pull requests are the ones eligible
-		// for auto-merge. Take the pull request back rather than leave a
-		// mergeable shrink behind.
-		logger.Error(err, "failed to label shrink pull request, closing it again",
-			"pr", pr.GetNumber())
-		if closeErr := g.ClosePR(ctx, pr.GetNumber(), unlabelledShrinkComment); closeErr != nil {
-			return 0, fmt.Errorf(
-				"failed to label shrink PR %d (%w) and failed to close it again: %w",
-				pr.GetNumber(), err, closeErr)
-		}
-		return 0, fmt.Errorf("failed to label shrink PR %d, closed it again: %w",
-			pr.GetNumber(), err)
+		// The labels are an audit aid only: direction and ownership are read
+		// from the branch name, so a missing label changes no behaviour.
+		log.FromContext(ctx).Error(err, "failed to label pull request",
+			"pr", pr.GetNumber(), "direction", direction)
 	}
 
 	return pr.GetNumber(), nil
 }
-
-const unlabelledShrinkComment = "Closing this pull request: its direction " +
-	"label could not be attached, and an unlabelled shrink proposal would " +
-	"later be mistaken for a growth proposal. A replacement will be opened " +
-	"on the next reconcile."
 
 // labelAttempts is how often CreatePR tries to attach the labels before it
 // treats the failure as final.
@@ -348,7 +407,7 @@ func (g *GitHubProvider) UpdatePR(ctx context.Context, prID int, quotaName, name
 		return err
 	}
 
-	targetFile, fileContent, err := g.findQuotaFile(ctx, basePath, branchName, quotaName)
+	targetFile, fileContent, err := g.findQuotaFile(ctx, basePath, branchName, namespace, quotaName)
 	if err != nil {
 		return err
 	}
@@ -359,7 +418,7 @@ func (g *GitHubProvider) UpdatePR(ctx context.Context, prID int, quotaName, name
 	}
 
 	// 3. Apply new changes
-	newContent := applyChangesToYaml(content, newLimits)
+	newContent := applyChangesToYaml(content, namespace, quotaName, newLimits)
 
 	// Check if content actually changed to avoid empty commits
 	if newContent == content {
@@ -383,7 +442,8 @@ func (g *GitHubProvider) UpdatePR(ctx context.Context, prID int, quotaName, name
 	// Only send the fields we intend to change. Passing the full PR object
 	// returned by Get would also marshal head/base/state, which the Edit endpoint
 	// rejects (422) because base must be a branch name, not an object.
-	newBody := generatePRBody(namespace, quotaName, newLimits)
+	// Only a grow decision ever rewrites a pull request (see handleActivePR).
+	newBody := generatePRBody(g.clusterName, namespace, quotaName, DirectionGrow, newLimits)
 	update := &github.PullRequest{Body: github.Ptr(newBody)}
 	_, _, err = g.client.PullRequests.Edit(ctx, g.owner, g.repo, prID, update)
 	if err != nil {
@@ -393,45 +453,30 @@ func (g *GitHubProvider) UpdatePR(ctx context.Context, prID int, quotaName, name
 	return nil
 }
 
+// branchPrefix is the head-branch prefix of every pull request this cluster
+// opens for namespace/quota in the given direction. The trailing "/" keeps
+// quota "compute" from matching quota "compute2".
+func (g *GitHubProvider) branchPrefix(direction, namespace, quotaName string) string {
+	return fmt.Sprintf("resize/%s/%s/%s/%s/", g.clusterName, direction, namespace, quotaName)
+}
+
 // FindOpenPR lists open pull requests and returns the number and direction of
-// the one whose head branch matches the deterministic resizer branch prefix
-// for the given namespace/quota. Returns 0 and an empty direction if no
-// matching open PR exists.
+// the one whose head branch this cluster created for namespace/quota (see
+// CreatePR). Returns 0 and an empty direction if none exists.
 //
-// The direction is read from the branch name whenever the branch was created
-// with it encoded (see CreatePR): that is structurally reliable, since the
-// branch and the pull request are created in the same call and cannot drift
-// apart. A branch predating that encoding falls back to directionFromLabels,
-// the same recovery path used before this function knew about branch-encoded
-// directions — an in-flight pull request from before the upgrade must still
-// be found, not orphaned.
-//
-// The new-shape prefixes use "/" as their segment separator (see CreatePR):
-// a Kubernetes namespace or quota name cannot contain "/", so
-// growPrefix/shrinkPrefix can never match a legacyPrefix branch from a
-// different namespace/quota pair — unlike an all-"-" scheme, where namespace
-// "shrink-team" and namespace "team" could otherwise both produce
-// "resize/shrink-team-...".
-//
-// A legacy match is only ever a fallback, never a first-past-the-post win.
-// The legacy shape is ambiguous in a way the new one is not — "resize/team-a-
-// compute-…" belongs to namespace "team-a" quota "compute" and to namespace
-// "team" quota "a-compute" alike — so a namespace that has its own new-shape
-// pull request must adopt that one regardless of where GitHub happens to list
-// the two. Deciding per pull request would hand the outcome to list order and
-// let a namespace adopt a neighbour's pull request, then update, close or
-// merge it.
+// Only branches carrying this cluster's name are matched. Branches from
+// before the cluster segment existed are deliberately ignored: nothing in
+// them says which cluster opened them, and when several clusters share one
+// repository, adopting one would hand another cluster's pull request to this
+// one to update, merge or close. Pull requests already recorded in a lease
+// are unaffected; this lookup only recovers ones whose lease write was lost.
 func (g *GitHubProvider) FindOpenPR(ctx context.Context, namespace, quotaName string) (int, string, error) {
-	growPrefix := fmt.Sprintf("resize/%s/%s/%s/", DirectionGrow, namespace, quotaName)
-	shrinkPrefix := fmt.Sprintf("resize/%s/%s/%s/", DirectionShrink, namespace, quotaName)
-	legacyPrefix := fmt.Sprintf("resize/%s-%s-", namespace, quotaName)
+	growPrefix := g.branchPrefix(DirectionGrow, namespace, quotaName)
+	shrinkPrefix := g.branchPrefix(DirectionShrink, namespace, quotaName)
 	opts := &github.PullRequestListOptions{
 		State:       "open",
 		ListOptions: github.ListOptions{PerPage: 100},
 	}
-
-	legacyID := 0
-	legacyDirection := ""
 
 	for {
 		prs, resp, err := g.client.PullRequests.List(ctx, g.owner, g.repo, opts)
@@ -439,61 +484,19 @@ func (g *GitHubProvider) FindOpenPR(ctx context.Context, namespace, quotaName st
 			return 0, "", fmt.Errorf("failed to list pull requests: %w", err)
 		}
 		for _, pr := range prs {
-			if pr.Head == nil {
-				continue
-			}
-			ref := pr.Head.GetRef()
+			ref := pr.GetHead().GetRef()
 			switch {
 			case strings.HasPrefix(ref, growPrefix):
 				return pr.GetNumber(), DirectionGrow, nil
 			case strings.HasPrefix(ref, shrinkPrefix):
 				return pr.GetNumber(), DirectionShrink, nil
-			case strings.HasPrefix(ref, legacyPrefix):
-				if legacyID == 0 {
-					legacyID = pr.GetNumber()
-					legacyDirection = directionFromLabels(pr.Labels)
-				}
 			}
 		}
 		if resp.NextPage == 0 {
-			break
+			return 0, "", nil
 		}
 		opts.Page = resp.NextPage
 	}
-	if legacyID != 0 {
-		return legacyID, legacyDirection, nil
-	}
-	return 0, "", nil
-}
-
-// directionFromLabels reads the direction label and never invents a value it
-// did not recognise.
-//
-// No direction label at all means the pull request predates the label;
-// classifying it as grow preserves the behaviour those pull requests were
-// opened under. A label that is present but is not exactly "grow" is a
-// different case: labels are writable by anyone with repository access, so an
-// unrecognised value is evidence that something other than this controller
-// wrote it. Reading it as shrink is the safe direction — shrink proposals are
-// never auto-merged, so the cost of being wrong is one human review, whereas
-// reading it as grow would cost an unreviewed merge of lowered limits.
-//
-// For the same reason every direction label is inspected rather than the first
-// one found. Nothing stops a second one being added next to the label this
-// controller wrote, and stopping at the first match would let a grow label
-// pinned onto a genuine shrink decide the outcome by list order alone.
-func directionFromLabels(labels []*github.Label) string {
-	for _, label := range labels {
-		name := label.GetName()
-		if !strings.HasPrefix(name, labelDirectionPrefix) {
-			continue
-		}
-		if strings.TrimPrefix(name, labelDirectionPrefix) != DirectionGrow {
-			return DirectionShrink
-		}
-	}
-	// Either no direction label at all, or every one of them said grow.
-	return DirectionGrow
 }
 
 // ClosePR records why the pull request is being abandoned and then closes it.
@@ -514,7 +517,7 @@ func (g *GitHubProvider) ClosePR(ctx context.Context, prID int, comment string) 
 	return nil
 }
 
-func (g *GitHubProvider) findQuotaFile(ctx context.Context, basePath, ref, quotaName string) (string, *github.RepositoryContent, error) {
+func (g *GitHubProvider) findQuotaFile(ctx context.Context, basePath, ref, namespace, quotaName string) (string, *github.RepositoryContent, error) {
 	// List files in directory
 	_, dirContent, _, err := g.client.Repositories.GetContents(ctx, g.owner, g.repo, basePath, &github.RepositoryContentGetOptions{Ref: ref})
 	if err != nil {
@@ -545,9 +548,13 @@ func (g *GitHubProvider) findQuotaFile(ctx context.Context, basePath, ref, quota
 			continue
 		}
 
-		// Simple check: Does it contain "kind: ResourceQuota" and "name: <quotaName>"?
-		// This is a heuristic. A proper YAML parser would be better.
-		if strings.Contains(content, "kind: ResourceQuota") && strings.Contains(content, fmt.Sprintf("name: %s", quotaName)) {
+		// A substring check would let quota "compute" claim the file of
+		// "compute-large"; only an exact ResourceQuota match counts.
+		docs, err := parseYAMLDocs(content)
+		if err != nil {
+			continue
+		}
+		if quotaDoc(docs, namespace, quotaName) != nil {
 			return file.GetPath(), fc, nil
 		}
 	}
@@ -557,10 +564,15 @@ func (g *GitHubProvider) findQuotaFile(ctx context.Context, basePath, ref, quota
 
 // Helper functions
 
-func generatePRBody(ns, quota string, limits map[corev1.ResourceName]resource.Quantity) string {
+func generatePRBody(cluster, ns, quota, direction string, limits map[corev1.ResourceName]resource.Quantity) string {
+	verb := "increase"
+	if direction == DirectionShrink {
+		verb = "decrease"
+	}
 	var sb strings.Builder
 	_, _ = fmt.Fprintf(&sb, "### Quota Resize Recommendation for `%s` in `%s`\n\n", quota, ns)
-	sb.WriteString("The Namespace Resizer Controller detected a need to increase the following limits:\n\n")
+	_, _ = fmt.Fprintf(&sb, "**Cluster:** `%s`\n\n", cluster)
+	_, _ = fmt.Fprintf(&sb, "The Namespace Resizer Controller detected a need to %s the following limits:\n\n", verb)
 	sb.WriteString("| Resource | New Limit |\n")
 	sb.WriteString("| :--- | :--- |\n")
 	for res, qty := range limits {
@@ -570,81 +582,87 @@ func generatePRBody(ns, quota string, limits map[corev1.ResourceName]resource.Qu
 	return sb.String()
 }
 
-func applyChangesToYaml(content string, limits map[corev1.ResourceName]resource.Quantity) string {
+func parseYAMLDocs(content string) ([]*yaml.Node, error) {
 	decoder := yaml.NewDecoder(strings.NewReader(content))
 	var nodes []*yaml.Node
-
 	for {
 		var node yaml.Node
 		if err := decoder.Decode(&node); err != nil {
 			if err == io.EOF {
-				break
+				return nodes, nil
 			}
-			// If parsing fails, return original content to avoid corrupting the file
-			// or modifying the wrong resources via naive replacement.
-			return content
+			return nil, err
 		}
 		nodes = append(nodes, &node)
 	}
+}
 
-	// Helper to find a value node for a given key in a mapping node
-	var findValueNode func(n *yaml.Node, key string) *yaml.Node
-	findValueNode = func(n *yaml.Node, key string) *yaml.Node {
-		if n.Kind == yaml.DocumentNode && len(n.Content) > 0 {
-			return findValueNode(n.Content[0], key)
-		}
-		if n.Kind == yaml.MappingNode {
-			for i := 0; i < len(n.Content); i += 2 {
-				if n.Content[i].Value == key {
-					return n.Content[i+1]
-				}
-			}
-		}
+// mappingValue returns the value node for key in a mapping (or a document
+// wrapping one), or nil.
+func mappingValue(n *yaml.Node, key string) *yaml.Node {
+	if n == nil {
 		return nil
 	}
+	if n.Kind == yaml.DocumentNode && len(n.Content) > 0 {
+		return mappingValue(n.Content[0], key)
+	}
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Value == key {
+				return n.Content[i+1]
+			}
+		}
+	}
+	return nil
+}
 
-	for _, node := range nodes {
-		// Check Kind
-		kindNode := findValueNode(node, "kind")
-		if kindNode == nil || kindNode.Value != "ResourceQuota" {
+// quotaDoc returns the document that defines ResourceQuota quotaName. A
+// document that names a different namespace does not count; one with no
+// namespace does, since it takes the namespace it is applied to.
+func quotaDoc(docs []*yaml.Node, namespace, quotaName string) *yaml.Node {
+	for _, doc := range docs {
+		if kind := mappingValue(doc, "kind"); kind == nil || kind.Value != "ResourceQuota" {
 			continue
 		}
+		meta := mappingValue(doc, "metadata")
+		if name := mappingValue(meta, "name"); name == nil || name.Value != quotaName {
+			continue
+		}
+		if ns := mappingValue(meta, "namespace"); ns != nil && ns.Value != namespace {
+			continue
+		}
+		return doc
+	}
+	return nil
+}
 
-		// Navigate to spec -> hard
-		specNode := findValueNode(node, "spec")
-		if specNode != nil {
-			hardNode := findValueNode(specNode, "hard")
-			if hardNode != nil && hardNode.Kind == yaml.MappingNode {
-				// We are in 'hard' map
-				for res, qty := range limits {
-					found := false
-					// Try to find and update existing key
-					for i := 0; i < len(hardNode.Content); i += 2 {
-						keyNode := hardNode.Content[i]
-						valNode := hardNode.Content[i+1]
-						if matchesResourceKey(keyNode.Value, res) {
-							valNode.Value = qty.String()
-							valNode.Style = yaml.DoubleQuotedStyle
-							found = true
-							// Don't break, in case multiple aliases exist (e.g. cpu and requests.cpu)
-						}
-					}
+// applyChangesToYaml sets the given limits on ResourceQuota quotaName and
+// leaves every other document — including other quotas in the same file —
+// untouched. On any parse or encode problem it returns content unchanged.
+func applyChangesToYaml(content, namespace, quotaName string, limits map[corev1.ResourceName]resource.Quantity) string {
+	nodes, err := parseYAMLDocs(content)
+	if err != nil {
+		return content
+	}
+	hardNode := mappingValue(mappingValue(quotaDoc(nodes, namespace, quotaName), "spec"), "hard")
+	if hardNode == nil || hardNode.Kind != yaml.MappingNode {
+		return content
+	}
 
-					// If not found, append new key-value pair
-					if !found {
-						keyNode := &yaml.Node{
-							Kind:  yaml.ScalarNode,
-							Value: string(res),
-						}
-						valNode := &yaml.Node{
-							Kind:  yaml.ScalarNode,
-							Value: qty.String(),
-							Style: yaml.DoubleQuotedStyle,
-						}
-						hardNode.Content = append(hardNode.Content, keyNode, valNode)
-					}
-				}
+	for res, qty := range limits {
+		found := false
+		for i := 0; i+1 < len(hardNode.Content); i += 2 {
+			if matchesResourceKey(hardNode.Content[i].Value, res) {
+				hardNode.Content[i+1].Value = qty.String()
+				hardNode.Content[i+1].Style = yaml.DoubleQuotedStyle
+				found = true
+				// Don't break, in case multiple aliases exist (e.g. cpu and requests.cpu)
 			}
+		}
+		if !found {
+			hardNode.Content = append(hardNode.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: string(res)},
+				&yaml.Node{Kind: yaml.ScalarNode, Value: qty.String(), Style: yaml.DoubleQuotedStyle})
 		}
 	}
 

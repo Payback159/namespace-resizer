@@ -83,7 +83,8 @@ Two effects that look surprising at first but are correct:
 ### E. Further Safety Guarantees
 
 *   **Shrink PRs are never merged automatically** — regardless of `--enable-auto-merge` and the `resizer.io/auto-merge` annotation. A reduction is always a deliberate human decision.
-*   **A PR with no recognisable direction label counts as a grow; a PR whose label is not unambiguously `grow` counts as a shrink** (see [ARCHITECTURE.md](ARCHITECTURE.md) section 3.5). In case of doubt that costs one extra review round instead of an unreviewed merge.
+*   **Direction and cluster come from the branch name, never from labels** (see [ARCHITECTURE.md](ARCHITECTURE.md) section 3.5). Several clusters can share one repository as long as each has its own `CLUSTER_NAME`; an instance only ever adopts pull requests whose branch carries its own cluster name.
+*   **Auto-merge is pinned to the checked commit.** The merge request carries the head SHA the status check saw; if anything was pushed in between, GitHub rejects the merge and the next reconcile checks again.
 *   **A shrink is never proposed from a failed event scan** (see 2.B).
 *   **A genuine emergency closes an open shrink PR and takes over** (see 4.C, supersede).
 

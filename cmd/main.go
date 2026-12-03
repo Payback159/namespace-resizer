@@ -29,6 +29,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -268,6 +269,13 @@ func main() {
 		setupLog.Error(nil, "GitHub configuration missing", "owner", githubOwner, "repo", githubRepo, "cluster", clusterName)
 		os.Exit(1)
 	}
+	// CLUSTER_NAME is a segment of every resizer branch name and is what
+	// tells clusters sharing one repository apart, so it must be a valid,
+	// "/"-free ref component.
+	if errs := validation.IsDNS1123Subdomain(clusterName); clusterName != "" && len(errs) > 0 {
+		setupLog.Error(nil, "invalid CLUSTER_NAME", "cluster", clusterName, "errors", errs)
+		os.Exit(1)
+	}
 
 	locker := lock.NewLeaseLocker(mgr.GetClient())
 
@@ -289,6 +297,7 @@ func main() {
 		// GetEventRecorderFor returns the legacy record.EventRecorder. We keep it
 		// intentionally; migrating to the new events.EventRecorder API is tracked separately.
 		Recorder:        mgr.GetEventRecorderFor("namespace-resizer"), //nolint:staticcheck // legacy events API
+		APIReader:       mgr.GetAPIReader(),
 		GitProvider:     gitProvider,
 		Locker:          locker,
 		Observer:        observer,
