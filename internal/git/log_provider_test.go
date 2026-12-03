@@ -26,7 +26,7 @@ func TestStatefulLogProvider_ConcurrentAccess(t *testing.T) {
 			}
 			_, _ = p.GetPRStatus(ctx, id)
 			_, _, _ = p.FindOpenPR(ctx, "ns", "quota")
-			_ = p.MergePR(ctx, id, "squash")
+			_ = p.MergePR(ctx, id, "sha", "squash")
 			_, _ = p.GetPRStatus(ctx, id)
 		}()
 	}

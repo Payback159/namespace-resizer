@@ -100,6 +100,9 @@ func TestIsCountable(t *testing.T) {
 		corev1.ResourceName("count/jobs.batch"),
 		corev1.ResourceName("count/csistoragecapacities.storage.k8s.io"),
 		corev1.ResourceName("gold.storageclass.storage.k8s.io/persistentvolumeclaims"),
+		// Extended resources only accept whole numbers.
+		corev1.ResourceName("requests.nvidia.com/gpu"),
+		corev1.ResourceName("nvidia.com/gpu"),
 	}
 	for _, res := range countable {
 		if !IsCountable(res) {
@@ -112,6 +115,8 @@ func TestIsCountable(t *testing.T) {
 		corev1.ResourceLimitsMemory,
 		corev1.ResourceRequestsStorage,
 		corev1.ResourceName("gold.storageclass.storage.k8s.io/requests.storage"),
+		corev1.ResourceRequestsEphemeralStorage,
+		corev1.ResourceName("requests.hugepages-2Mi"),
 	}
 	for _, res := range divisible {
 		if IsCountable(res) {

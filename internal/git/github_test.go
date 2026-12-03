@@ -92,7 +92,7 @@ spec:
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := applyChangesToYaml(tt.input, tt.limits)
+			got := applyChangesToYaml(tt.input, "default", "test", tt.limits)
 			for _, exp := range tt.expected {
 				g.Expect(got).To(ContainSubstring(exp))
 			}
@@ -133,7 +133,7 @@ spec:
 		corev1.ResourceRequestsCPU: resource.MustParse("2"),
 	}
 
-	newContent := applyChangesToYaml(yamlContent, limits)
+	newContent := applyChangesToYaml(yamlContent, "default", "my-quota", limits)
 
 	// Check that Pod cpu is STILL 100m
 	g.Expect(newContent).To(ContainSubstring(`cpu: "100m"`), "Pod CPU should not be changed")
@@ -165,7 +165,7 @@ spec:
 		corev1.ResourceRequestsCPU: resource.MustParse("2"),
 	}
 
-	newContent := applyChangesToYaml(yamlContent, limits)
+	newContent := applyChangesToYaml(yamlContent, "default", "my-quota", limits)
 
 	g.Expect(newContent).To(ContainSubstring(`cpu: "100m"`), "Pod CPU should not be changed")
 	g.Expect(newContent).NotTo(ContainSubstring(`cpu: "2"`), "Pod CPU should not be updated to 2")
@@ -178,12 +178,17 @@ func TestGeneratePRBody(t *testing.T) {
 		corev1.ResourceCPU: resource.MustParse("10"),
 	}
 
-	body := generatePRBody("default", "my-quota", limits)
+	body := generatePRBody("prod-eu", "default", "my-quota", DirectionGrow, limits)
 
 	g.Expect(body).To(ContainSubstring("Quota Resize Recommendation"))
 	g.Expect(body).To(ContainSubstring("default"))
 	g.Expect(body).To(ContainSubstring("my-quota"))
 	g.Expect(body).To(ContainSubstring("| cpu | 10 |"))
+	g.Expect(body).To(ContainSubstring("`prod-eu`"))
+	g.Expect(body).To(ContainSubstring("need to increase"))
+
+	shrink := generatePRBody("prod-eu", "default", "my-quota", DirectionShrink, limits)
+	g.Expect(shrink).To(ContainSubstring("need to decrease"))
 }
 
 func TestGetPRStatus(t *testing.T) {
@@ -195,7 +200,14 @@ func TestGetPRStatus(t *testing.T) {
 	defer server.Close()
 
 	mux.HandleFunc("/repos/o/r/pulls/123", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprint(w, `{"state": "open", "merged": false}`)
+		_, _ = fmt.Fprint(w, `{"state": "open", "merged": false, "head": {"sha": "head-sha"}}`)
+	})
+
+	mux.HandleFunc("/repos/o/r/commits/head-sha/status", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"state": "pending", "total_count": 0}`)
+	})
+	mux.HandleFunc("/repos/o/r/commits/head-sha/check-runs", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"total_count": 1, "check_runs": [{"status": "completed", "conclusion": "failure"}]}`)
 	})
 
 	mux.HandleFunc("/repos/o/r/pulls/456", func(w http.ResponseWriter, r *http.Request) {
@@ -220,6 +232,11 @@ func TestGetPRStatus(t *testing.T) {
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(status.IsOpen).To(BeTrue())
 	g.Expect(status.IsMerged).To(BeFalse())
+	g.Expect(status.HeadSHA).To(Equal("head-sha"))
+	// An Actions-only repository: no commit statuses, one failed check run.
+	// It must not look like "no CI".
+	g.Expect(status.ChecksTotalCount).To(Equal(1))
+	g.Expect(status.ChecksState).To(Equal("failure"))
 
 	// Test Merged PR
 	status, err = provider.GetPRStatus(context.TODO(), 456)
@@ -358,4 +375,97 @@ func TestUpdatePR(t *testing.T) {
 
 	err := provider.UpdatePR(context.TODO(), 101, "my-quota", "default", nil, limits)
 	g.Expect(err).ToNot(HaveOccurred())
+}
+
+func TestCombineChecks(t *testing.T) {
+	run := func(status, conclusion string) *github.CheckRun {
+		return &github.CheckRun{Status: github.Ptr(status), Conclusion: github.Ptr(conclusion)}
+	}
+	statuses := func(state string, n int) *github.CombinedStatus {
+		return &github.CombinedStatus{State: github.Ptr(state), TotalCount: github.Ptr(n)}
+	}
+	cases := []struct {
+		name   string
+		status *github.CombinedStatus
+		runs   []*github.CheckRun
+		want   string
+	}{
+		{"no CI at all", statuses("pending", 0), nil, ""},
+		{"statuses only", statuses("success", 2), nil, "success"},
+		{"status error", statuses("error", 1), nil, "failure"},
+		{"runs only, all fine", statuses("pending", 0), []*github.CheckRun{run("completed", "success"), run("completed", "skipped")}, "success"},
+		{"run still running", statuses("success", 1), []*github.CheckRun{run("in_progress", "")}, "pending"},
+		{"run failed beats running", statuses("pending", 0), []*github.CheckRun{run("in_progress", ""), run("completed", "timed_out")}, "failure"},
+		{"failed status beats running run", statuses("failure", 1), []*github.CheckRun{run("queued", "")}, "failure"},
+		{"pending status, green runs", statuses("pending", 1), []*github.CheckRun{run("completed", "success")}, "pending"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := combineChecks(tc.status, tc.runs); got != tc.want {
+				t.Errorf("combineChecks = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestApplyChangesToYaml_OnlyTheNamedQuota pins that a file holding several
+// quotas only has the named one changed — not a quota whose name merely
+// contains it, and not one of the same name in another namespace.
+func TestApplyChangesToYaml_OnlyTheNamedQuota(t *testing.T) {
+	g := NewWithT(t)
+	content := `kind: ResourceQuota
+metadata:
+  name: compute-large
+spec:
+  hard:
+    cpu: "10"
+---
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: other
+spec:
+  hard:
+    cpu: "20"
+---
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: team-a
+spec:
+  hard:
+    cpu: "1"
+`
+	got := applyChangesToYaml(content, "team-a", "compute", map[corev1.ResourceName]resource.Quantity{
+		corev1.ResourceCPU: resource.MustParse("5"),
+	})
+	g.Expect(got).To(ContainSubstring(`cpu: "10"`))
+	g.Expect(got).To(ContainSubstring(`cpu: "20"`))
+	g.Expect(got).To(ContainSubstring(`cpu: "5"`))
+	g.Expect(got).NotTo(ContainSubstring(`cpu: "1"` + "\n"))
+
+	docs, err := parseYAMLDocs(content)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(quotaDoc(docs, "team-a", "comp")).To(BeNil(), "a prefix of a name is not a match")
+	g.Expect(quotaDoc(docs, "team-b", "compute")).To(BeNil(), "another namespace's quota is not a match")
+}
+
+func TestResolvePath_GitPathOverride(t *testing.T) {
+	g := NewWithT(t)
+	provider := &GitHubProvider{
+		clusterName:  "c",
+		pathTemplate: template.Must(template.New("p").Parse("managed/{{ .Cluster }}/{{ .Namespace }}")),
+	}
+	got, err := provider.resolvePath("ns", map[string]string{"resizer.io/git-path": "teams/a/"})
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(got).To(Equal("teams/a"))
+
+	for _, bad := range []string{"", "/etc", "..", "../other-repo", "teams/../../x"} {
+		_, err := provider.resolvePath("ns", map[string]string{"resizer.io/git-path": bad})
+		g.Expect(err).To(HaveOccurred(), bad)
+	}
+
+	got, err = provider.resolvePath("ns", nil)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(got).To(Equal("managed/c/ns"))
 }

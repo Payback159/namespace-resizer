@@ -207,7 +207,7 @@ func TestHandleActivePR_MergeReleasesLock(t *testing.T) {
 
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, quota).Build()
 	locker := lock.NewLeaseLocker(fakeClient)
-	g.Expect(locker.AcquireLock(ctx, prTestNS, prTestQuota, 123)).To(Succeed())
+	g.Expect(locker.MutateState(ctx, prTestNS, prTestQuota, func(s *lock.State) { s.PRID = 123 })).To(Succeed())
 
 	fakeGit := &FakeGitProvider{PRStatus: &git.PRStatus{IsOpen: true, Mergeable: true, MergeableState: "clean", ChecksState: "success"}}
 	r := &ResourceQuotaReconciler{

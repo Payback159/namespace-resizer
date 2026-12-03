@@ -8,17 +8,33 @@ import (
 )
 
 func TestParseEventMessage(t *testing.T) {
-	msg := `create Pod burst-sts-0 in StatefulSet burst-sts failed error: pods "burst-sts-0" is forbidden: exceeded quota: sts-burst-quota, requested: requests.cpu=200m, used: requests.cpu=0, limited: requests.cpu=100m`
+	cases := map[string]map[corev1.ResourceName]int64{
+		`create Pod burst-sts-0 in StatefulSet burst-sts failed error: pods "burst-sts-0" is forbidden: exceeded quota: sts-burst-quota, requested: requests.cpu=200m, used: requests.cpu=0, limited: requests.cpu=100m`: {
+			"requests.cpu": 200,
+		},
+		// Several exceeded resources: only the first used to be returned.
+		`pods "web-0" is forbidden: exceeded quota: compute, requested: limits.cpu=1,requests.cpu=500m, used: limits.cpu=10,requests.cpu=5, limited: limits.cpu=10,requests.cpu=5`: {
+			"limits.cpu":   1000,
+			"requests.cpu": 500,
+		},
+	}
+	for msg, want := range cases {
+		got, err := ParseEventMessage(msg)
+		if err != nil {
+			t.Fatalf("ParseEventMessage() error = %v, want nil", err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+		for name, milli := range want {
+			if q := got[name]; q.MilliValue() != milli {
+				t.Errorf("%s = %dm, want %dm", name, q.MilliValue(), milli)
+			}
+		}
+	}
 
-	resName, qty, err := ParseEventMessage(msg)
-	if err != nil {
-		t.Fatalf("ParseEventMessage() error = %v, want nil", err)
-	}
-	if resName != corev1.ResourceName("requests.cpu") {
-		t.Errorf("resName = %s, want requests.cpu", resName)
-	}
-	if got := qty.MilliValue(); got != 200 {
-		t.Errorf("qty.MilliValue() = %d, want 200", got)
+	if _, err := ParseEventMessage("exceeded quota: compute"); err == nil {
+		t.Error("a message without a requested section must be an error")
 	}
 }
 
@@ -169,5 +185,37 @@ func TestPVCRequests(t *testing.T) {
 				t.Errorf("requests.storage = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestPodRequests_RequestsAndLimitsStaySeparate pins that resources outside
+// cpu/memory are no longer summed across requests and limits onto one key.
+func TestPodRequests_RequestsAndLimitsStaySeparate(t *testing.T) {
+	spec := corev1.PodSpec{Containers: []corev1.Container{{
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+				"nvidia.com/gpu":                resource.MustParse("1"),
+			},
+			Limits: corev1.ResourceList{
+				corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
+				"nvidia.com/gpu":                resource.MustParse("1"),
+			},
+		},
+	}}}
+	got := PodRequests(spec)
+	want := map[corev1.ResourceName]int64{
+		"requests.ephemeral-storage": 1 << 30 * 1000,
+		"limits.ephemeral-storage":   2 << 30 * 1000,
+		"requests.nvidia.com/gpu":    1000,
+		"limits.nvidia.com/gpu":      1000,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %d, want %d", k, got[k], v)
+		}
 	}
 }

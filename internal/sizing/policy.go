@@ -16,6 +16,16 @@ const AnnotationPrefix = "resizer.io/"
 // DefaultKey is the map key holding the namespace-wide fallback value.
 const DefaultKey corev1.ResourceName = "default"
 
+// Upper bounds for annotation values. Beyond them a value is far more likely
+// a typo than intent, and some would overflow: +Inf headroom turns the target
+// into MinInt64, a huge day count turns a cooldown negative.
+const (
+	maxHeadroom   = 10.0 // 1000 %
+	minThreshold  = 10.0 // derived headroom 9, within maxHeadroom
+	maxDays       = 3650
+	maxWindowDays = 365
+)
+
 const (
 	trueValue  = "true"
 	falseValue = "false"
@@ -117,7 +127,14 @@ func (p Policy) MinFor(res corev1.ResourceName) (resource.Quantity, bool) {
 // "gold.storageclass.storage.k8s.io/persistentvolumeclaims" — whose scope
 // contains the word "storage" while the key itself counts claims — is not
 // mistaken for the storage family.
+//
+// Countable keys have no family: "count/storageclasses.storage.k8s.io"
+// counts objects, and inheriting a byte-valued storage minimum or headroom
+// because its name contains "storage" would be meaningless.
 func resourceFamily(res corev1.ResourceName) (corev1.ResourceName, bool) {
+	if IsCountable(res) {
+		return "", false
+	}
 	name := measureOf(res)
 	switch {
 	case strings.Contains(name, "cpu"):
@@ -141,11 +158,13 @@ func resourceFamily(res corev1.ResourceName) (corev1.ResourceName, bool) {
 func parseScalar(name, value string, out *Policy) PolicyWarning {
 	switch {
 	case strings.HasSuffix(name, "-min"):
-		if q, err := resource.ParseQuantity(value); err == nil {
+		// overflowsMilliValue also rejects negatives: a floor that wraps
+		// around in MilliValue would silently stop being a floor.
+		if q, err := resource.ParseQuantity(value); err == nil && !overflowsMilliValue(q) {
 			out.Min[corev1.ResourceName(strings.TrimSuffix(name, "-min"))] = q
 			return PolicyWarning{}
 		}
-		return rejectionWarning(name, value, "must be a valid resource quantity")
+		return rejectionWarning(name, value, "must be a non-negative resource quantity")
 	case name == "tolerance":
 		if v, ok := parseFraction(value); ok && v >= 0 && v < 1 {
 			out.Tolerance = v
@@ -159,33 +178,35 @@ func parseScalar(name, value string, out *Policy) PolicyWarning {
 		}
 		return rejectionWarning(name, value, "must be a fraction in (0, 1), e.g. \"0.25\" or \"25%\"")
 	case name == "window-days":
-		if v, err := strconv.Atoi(value); err == nil && v > 0 {
+		if v, err := strconv.Atoi(value); err == nil && v > 0 && v <= maxWindowDays {
 			out.WindowDays = v
 			return PolicyWarning{}
 		}
-		return rejectionWarning(name, value, "must be a positive integer")
+		return rejectionWarning(name, value, "must be an integer in [1, 365]")
 	case name == "shrink-cooldown-days":
-		if v, err := strconv.Atoi(value); err == nil && v >= 0 {
+		// The upper bounds here and below keep time.Duration from
+		// overflowing into a negative value, which would disable the gate.
+		if v, err := strconv.Atoi(value); err == nil && v >= 0 && v <= maxDays {
 			out.ShrinkCooldown = time.Duration(v) * 24 * time.Hour
 			return PolicyWarning{}
 		}
-		return rejectionWarning(name, value, "must be a non-negative integer")
+		return rejectionWarning(name, value, "must be an integer in [0, 3650]")
 	case name == "shrink-pr-ttl-days":
-		if v, err := strconv.Atoi(value); err == nil && v > 0 {
+		if v, err := strconv.Atoi(value); err == nil && v > 0 && v <= maxDays {
 			out.ShrinkPRTTL = time.Duration(v) * 24 * time.Hour
 			return PolicyWarning{}
 		}
-		return rejectionWarning(name, value, "must be a positive integer")
+		return rejectionWarning(name, value, "must be an integer in [1, 3650]")
 	case name == "cooldown-minutes":
-		if v, err := strconv.Atoi(value); err == nil && v >= 0 {
+		if v, err := strconv.Atoi(value); err == nil && v >= 0 && v <= maxDays*24*60 {
 			out.GrowCooldown = time.Duration(v) * time.Minute
 			return PolicyWarning{}
 		}
-		return rejectionWarning(name, value, "must be a non-negative integer")
+		return rejectionWarning(name, value, "must be an integer in [0, 5256000]")
 	case name == "enabled":
-		out.Enabled = value != falseValue
+		return parseOptOut(name, value, &out.Enabled)
 	case name == "shrink-enabled":
-		return parseShrinkOptOut(value, out)
+		return parseOptOut(name, value, &out.ShrinkEnabled)
 	}
 	return PolicyWarning{}
 }
@@ -201,31 +222,25 @@ func rejectionWarning(name, value, requirement string) PolicyWarning {
 	}
 }
 
-// parseShrinkOptOut applies the shrink-enabled annotation, which is opt-out
-// only: a namespace may switch shrinking off, never on. Enabling it is the
-// operator's decision, made with the flag.
-//
-// Only an explicit "true" leaves shrinking as the flag left it. Every other
-// value switches it off, because the sole reason to write this annotation is
-// to opt out, and a spelling we do not recognise is far likelier to be an
-// attempt at that than a request to keep shrinking on. An unrecognised value
-// is a WarningRejected warning, same as any other invalid annotation value —
-// it silently changed the effective policy (shrinking is now off) and an
-// operator relying on shrinking needs to see that, not a debug line.
-func parseShrinkOptOut(value string, out *Policy) PolicyWarning {
+// parseOptOut applies an opt-out annotation ("enabled", "shrink-enabled"):
+// it can switch its flag off, never on against the base policy. "true" and
+// "false" match case-insensitively; anything else is most likely a typo for
+// an opt-out, so it switches the flag off too and is reported, rather than
+// being read as "enabled" as an exact comparison against "false" did.
+func parseOptOut(name, value string, flag *bool) PolicyWarning {
 	switch {
 	case strings.EqualFold(value, trueValue):
 		return PolicyWarning{}
 	case strings.EqualFold(value, falseValue):
-		out.ShrinkEnabled = false
+		*flag = false
 		return PolicyWarning{}
 	default:
-		out.ShrinkEnabled = false
+		*flag = false
 		return PolicyWarning{
 			Kind: WarningRejected,
-			Message: fmt.Sprintf("annotation %sshrink-enabled has the unrecognised "+
-				"value %q, so shrinking is switched off for this namespace; "+
-				"use \"true\" or \"false\"", AnnotationPrefix, value),
+			Message: fmt.Sprintf("annotation %s%s has the unrecognised "+
+				"value %q, so it is treated as \"false\" for this namespace; "+
+				"use \"true\" or \"false\"", AnnotationPrefix, name, value),
 		}
 	}
 }
@@ -256,25 +271,26 @@ func ParsePolicy(annotations map[string]string, base Policy) (Policy, []PolicyWa
 
 		switch {
 		case strings.HasSuffix(name, "headroom"):
-			if v, ok := parseFraction(value); ok && v >= 0 {
+			if v, ok := parseFraction(value); ok && v >= 0 && v <= maxHeadroom {
 				fromHeadroom[suffixKey(name, "headroom")] = v
 			} else {
 				warnings = append(warnings, rejectionWarning(name, value,
-					"must be a fraction >= 0, e.g. \"0.25\" or \"25%\""))
+					"must be a fraction in [0, 10], e.g. \"0.25\" or \"25%\""))
 			}
 		case strings.HasSuffix(name, "increment"):
-			if v, ok := parseFraction(value); ok && v >= 0 {
+			if v, ok := parseFraction(value); ok && v >= 0 && v <= maxHeadroom {
 				fromIncrement[suffixKey(name, "increment")] = v
 			} else {
 				warnings = append(warnings, rejectionWarning(name, value,
-					"must be a fraction >= 0, e.g. \"0.2\" or \"20%\""))
+					"must be a fraction in [0, 10], e.g. \"0.2\" or \"20%\""))
 			}
 		case strings.HasSuffix(name, "threshold"):
-			if v, err := strconv.ParseFloat(value, 64); err == nil && v > 0 && v <= 100 {
+			// The lower bound keeps the derived headroom within maxHeadroom.
+			if v, err := strconv.ParseFloat(value, 64); err == nil && v >= minThreshold && v <= 100 {
 				fromThreshold[suffixKey(name, "threshold")] = 100.0/v - 1.0
 			} else {
 				warnings = append(warnings, rejectionWarning(name, value,
-					"must be a percentage in (0, 100]"))
+					"must be a percentage in [10, 100]"))
 			}
 		default:
 			if w := parseScalar(name, value, &out); w.Message != "" {

@@ -380,6 +380,31 @@ func TestParsePolicy_RejectsInvalidValuesWithWarning(t *testing.T) {
 			func(p Policy) any { return p.GrowCooldown }, base.GrowCooldown},
 		{"requests.cpu-min not a quantity", "resizer.io/requests.cpu-min", "not-a-quantity",
 			func(p Policy) any { _, ok := p.MinFor(corev1.ResourceRequestsCPU); return ok }, false},
+		// Values that used to be accepted and then overflowed.
+		{"cpu-headroom infinite", "resizer.io/cpu-headroom", "Inf",
+			func(p Policy) any { return p.HeadroomFor(corev1.ResourceRequestsCPU) },
+			base.HeadroomFor(corev1.ResourceRequestsCPU)},
+		{"cpu-headroom huge", "resizer.io/cpu-headroom", "1e300",
+			func(p Policy) any { return p.HeadroomFor(corev1.ResourceRequestsCPU) },
+			base.HeadroomFor(corev1.ResourceRequestsCPU)},
+		{"cpu-increment infinite", "resizer.io/cpu-increment", "+Inf",
+			func(p Policy) any { return p.HeadroomFor(corev1.ResourceRequestsCPU) },
+			base.HeadroomFor(corev1.ResourceRequestsCPU)},
+		{"cpu-threshold tiny", "resizer.io/cpu-threshold", "1e-320",
+			func(p Policy) any { return p.HeadroomFor(corev1.ResourceRequestsCPU) },
+			base.HeadroomFor(corev1.ResourceRequestsCPU)},
+		{"window-days huge", "resizer.io/window-days", "100000",
+			func(p Policy) any { return p.WindowDays }, base.WindowDays},
+		{"shrink-cooldown-days overflowing", "resizer.io/shrink-cooldown-days", "400000",
+			func(p Policy) any { return p.ShrinkCooldown }, base.ShrinkCooldown},
+		{"shrink-pr-ttl-days overflowing", "resizer.io/shrink-pr-ttl-days", "400000",
+			func(p Policy) any { return p.ShrinkPRTTL }, base.ShrinkPRTTL},
+		{"cooldown-minutes overflowing", "resizer.io/cooldown-minutes", "999999999999",
+			func(p Policy) any { return p.GrowCooldown }, base.GrowCooldown},
+		{"requests.cpu-min negative", "resizer.io/requests.cpu-min", "-1",
+			func(p Policy) any { _, ok := p.MinFor(corev1.ResourceRequestsCPU); return ok }, false},
+		{"requests.cpu-min overflowing", "resizer.io/requests.cpu-min", "1E30",
+			func(p Policy) any { _, ok := p.MinFor(corev1.ResourceRequestsCPU); return ok }, false},
 	}
 
 	for _, tc := range cases {
@@ -446,5 +471,43 @@ func TestHeadroomFor_FamilyFallback(t *testing.T) {
 	}
 	if got := p.HeadroomFor(corev1.ResourceRequestsMemory); got != 0.25 {
 		t.Errorf("requests.memory headroom = %v, want 0.25 default", got)
+	}
+}
+
+// TestParsePolicy_EnabledOptOut pins that "False" or a typo no longer leaves
+// the namespace enabled: only an exact "false" used to opt out.
+func TestParsePolicy_EnabledOptOut(t *testing.T) {
+	cases := []struct {
+		value       string
+		wantEnabled bool
+		wantWarning bool
+	}{
+		{"true", true, false},
+		{"TRUE", true, false},
+		{"false", false, false},
+		{"False", false, false},
+		{"no", false, true},
+		{"0", false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.value, func(t *testing.T) {
+			p, warnings := ParsePolicy(map[string]string{"resizer.io/enabled": tc.value}, DefaultPolicy())
+			if p.Enabled != tc.wantEnabled {
+				t.Errorf("Enabled = %v, want %v", p.Enabled, tc.wantEnabled)
+			}
+			if (len(warnings) == 1) != tc.wantWarning {
+				t.Errorf("warnings = %v, want warning: %v", warnings, tc.wantWarning)
+			}
+		})
+	}
+}
+
+func TestMinFor_CountableKeyHasNoFamily(t *testing.T) {
+	p, _ := ParsePolicy(map[string]string{"resizer.io/storage-min": "10Gi"}, DefaultPolicy())
+	if _, ok := p.MinFor("count/storageclasses.storage.k8s.io"); ok {
+		t.Error("a count/ key must not inherit the storage minimum")
+	}
+	if _, ok := p.MinFor(corev1.ResourceRequestsStorage); !ok {
+		t.Error("requests.storage must still inherit the storage minimum")
 	}
 }

@@ -34,7 +34,7 @@ func measureOf(res corev1.ResourceName) string {
 // measuring a divisible amount. Countable keys only accept whole numbers,
 // so a fractional target must be rounded up before it is written back.
 func IsCountable(res corev1.ResourceName) bool {
-	if strings.HasPrefix(string(res), countPrefix) {
+	if strings.HasPrefix(string(res), countPrefix) || isExtendedResource(res) {
 		return true
 	}
 	switch corev1.ResourceName(measureOf(res)) {
@@ -50,6 +50,18 @@ func IsCountable(res corev1.ResourceName) bool {
 		return true
 	}
 	return false
+}
+
+// isExtendedResource reports whether a quota key such as
+// "requests.nvidia.com/gpu" names an extended resource. The API only accepts
+// whole numbers for those; "3750m" GPUs would be rejected. Native keys either
+// carry no domain or a kubernetes.io one, and storage-class scoped keys
+// ("gold.storageclass.storage.k8s.io/...") are not extended resources.
+func isExtendedResource(res corev1.ResourceName) bool {
+	name := strings.TrimPrefix(strings.TrimPrefix(string(res), "requests."), "limits.")
+	return strings.Contains(name, "/") &&
+		!strings.Contains(name, "kubernetes.io/") &&
+		!strings.Contains(name, ".storageclass.storage.k8s.io/")
 }
 
 // Quantize converts a computed milli-value back into a Quantity that

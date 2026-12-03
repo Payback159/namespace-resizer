@@ -11,29 +11,34 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
-// ParseEventMessage extracts the requested resource name and quantity from a
+// ParseEventMessage extracts every requested resource and quantity from a
 // ResourceQuota "exceeded quota" event message, e.g.
-// "exceeded quota: my-quota, requested: cpu=1, used: cpu=10, limited: cpu=10".
-func ParseEventMessage(message string) (corev1.ResourceName, resource.Quantity, error) {
-	// Parse message: "exceeded quota: my-quota, requested: cpu=1, used: cpu=10, limited: cpu=10"
-	parts := strings.Split(message, ",")
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if strings.HasPrefix(part, "requested: ") {
-			// "requested: cpu=500m"
-			reqPart := strings.TrimPrefix(part, "requested: ")
-			// "cpu=500m"
-			kv := strings.Split(reqPart, "=")
-			if len(kv) == 2 {
-				resName := corev1.ResourceName(kv[0])
-				reqQty, err := resource.ParseQuantity(kv[1])
-				if err == nil {
-					return resName, reqQty, nil
-				}
-			}
-		}
+// "exceeded quota: my-quota, requested: limits.cpu=1,requests.cpu=500m, used: ..., limited: ...".
+// Kubernetes joins several resources with "," and no space, the same
+// separator the message uses between its sections, so the requested section
+// is cut out first.
+func ParseEventMessage(message string) (map[corev1.ResourceName]resource.Quantity, error) {
+	_, rest, ok := strings.Cut(message, "requested: ")
+	if !ok {
+		return nil, fmt.Errorf("failed to parse message: no requested section")
 	}
-	return "", resource.Quantity{}, fmt.Errorf("failed to parse message")
+	section, _, _ := strings.Cut(rest, ", used: ")
+	requested := map[corev1.ResourceName]resource.Quantity{}
+	for _, pair := range strings.Split(section, ",") {
+		name, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if !ok {
+			continue
+		}
+		qty, err := resource.ParseQuantity(value)
+		if err != nil {
+			continue
+		}
+		requested[corev1.ResourceName(name)] = qty
+	}
+	if len(requested) == 0 {
+		return nil, fmt.Errorf("failed to parse message: no requested resources")
+	}
+	return requested, nil
 }
 
 // WorkloadKey strips the last segment (after the last hyphen) of a Pod or
@@ -53,95 +58,40 @@ func WorkloadKey(name string) string {
 	return name[:lastHyphen]
 }
 
+// podQuotaKey maps a container resource name onto the quota key it is
+// charged to: "cpu" -> "requests.cpu"/"limits.cpu", and the same for memory,
+// ephemeral-storage, hugepages and extended resources such as
+// "nvidia.com/gpu" -> "requests.nvidia.com/gpu". Requests and limits must
+// never share a key: summing them double-counted every resource not
+// spelled out in an explicit list.
+func podQuotaKey(name corev1.ResourceName, isLimit bool) corev1.ResourceName {
+	if isLimit {
+		return corev1.ResourceName("limits." + string(name))
+	}
+	return corev1.ResourceName("requests." + string(name))
+}
+
 // PodRequests computes the effective resource requests/limits for a PodSpec,
-// mapping short resource names onto their quota-scoped long keys (e.g. "cpu"
-// -> "requests.cpu"). The effective request is
-// max(sum(app containers), max(init containers)) per resource key.
+// keyed by quota key (see podQuotaKey). The effective value is
+// max(sum(app containers), max(init containers)) per key.
 func PodRequests(spec corev1.PodSpec) map[corev1.ResourceName]int64 {
 	reqs := make(map[corev1.ResourceName]int64)
-
-	// Helper to add resources with proper mapping
-	addResources := func(list corev1.ResourceList, isLimit bool) {
-		for name, qty := range list {
-			key := name
-			if isLimit {
-				switch name {
-				case corev1.ResourceCPU:
-					key = corev1.ResourceLimitsCPU
-				case corev1.ResourceMemory:
-					key = corev1.ResourceLimitsMemory
-				}
-			} else {
-				switch name {
-				case corev1.ResourceCPU:
-					key = corev1.ResourceRequestsCPU
-				case corev1.ResourceMemory:
-					key = corev1.ResourceRequestsMemory
-				case corev1.ResourceStorage:
-					key = corev1.ResourceRequestsStorage
-				}
-			}
-			reqs[key] += qty.MilliValue()
-		}
-	}
-
-	// 1. Sum of App Containers
 	for _, c := range spec.Containers {
-		addResources(c.Resources.Requests, false)
-		addResources(c.Resources.Limits, true)
-	}
-
-	// 2. Max of Init Containers (Effective Request logic)
-	// Note: For limits, the logic is similar (max of init vs sum of app).
-	// However, K8s resource formula is complex.
-	// For simplicity/safety in Quota resizing, taking the MAX of Init Containers
-	// and adding it to the App Containers (if Init is larger) is a safe upper bound.
-	// But strictly speaking: Effective = max( max(init), sum(app) )
-	// Our current logic was: sum(app) + max(init - sum(app), 0) ?
-	// No, the previous logic was:
-	// reqs[name] += qty (for app)
-	// if val > reqs[name] { reqs[name] = val } (for init)
-	// This implements max(sum(app), max(init)). Correct.
-
-	// We need to do this per-resource-key.
-	// Since we now map keys, we can just iterate and compare.
-	for _, c := range spec.InitContainers {
-		// We need a temporary map for this init container to handle the mapping
-		initReqs := make(map[corev1.ResourceName]int64)
-
-		// Helper for single container
-		addInit := func(list corev1.ResourceList, isLimit bool) {
-			for name, qty := range list {
-				key := name
-				if isLimit {
-					switch name {
-					case corev1.ResourceCPU:
-						key = corev1.ResourceLimitsCPU
-					case corev1.ResourceMemory:
-						key = corev1.ResourceLimitsMemory
-					}
-				} else {
-					switch name {
-					case corev1.ResourceCPU:
-						key = corev1.ResourceRequestsCPU
-					case corev1.ResourceMemory:
-						key = corev1.ResourceRequestsMemory
-					case corev1.ResourceStorage:
-						key = corev1.ResourceRequestsStorage
-					}
-				}
-				initReqs[key] = qty.MilliValue()
-			}
+		for name, qty := range c.Resources.Requests {
+			reqs[podQuotaKey(name, false)] += qty.MilliValue()
 		}
-
-		addInit(c.Resources.Requests, false)
-		addInit(c.Resources.Limits, true)
-
-		// Compare with current total
-		for k, v := range initReqs {
-			if v > reqs[k] {
-				reqs[k] = v
-			}
+		for name, qty := range c.Resources.Limits {
+			reqs[podQuotaKey(name, true)] += qty.MilliValue()
+		}
+	}
+	for _, c := range spec.InitContainers {
+		for name, qty := range c.Resources.Requests {
+			key := podQuotaKey(name, false)
+			reqs[key] = max(reqs[key], qty.MilliValue())
+		}
+		for name, qty := range c.Resources.Limits {
+			key := podQuotaKey(name, true)
+			reqs[key] = max(reqs[key], qty.MilliValue())
 		}
 	}
 	return reqs

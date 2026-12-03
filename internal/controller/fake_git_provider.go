@@ -11,6 +11,8 @@ import (
 type FakeGitProvider struct {
 	PRStatus   *git.PRStatus
 	MergedPRID int
+	// MergedSHA records the head SHA the most recent MergePR was pinned to.
+	MergedSHA string
 
 	// CreatePRID is the PR number returned by CreatePR (defaults to 1).
 	CreatePRID int
@@ -63,8 +65,9 @@ func (f *FakeGitProvider) UpdatePR(ctx context.Context, prID int, quotaName, nam
 	return nil
 }
 
-func (f *FakeGitProvider) MergePR(ctx context.Context, prID int, method string) error {
+func (f *FakeGitProvider) MergePR(ctx context.Context, prID int, headSHA, method string) error {
 	f.MergedPRID = prID
+	f.MergedSHA = headSHA
 	return nil
 }
 

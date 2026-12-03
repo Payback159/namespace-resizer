@@ -36,13 +36,19 @@ func (l *LeaseLocker) GetState(ctx context.Context, targetNS, quotaName string) 
 
 	var lease coordinationv1.Lease
 	err := l.client.Get(ctx, client.ObjectKey{Name: leaseName, Namespace: ControllerNamespace}, &lease)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			return State{}, nil
-		}
+	if err == nil {
+		return stateFromLease(&lease), nil
+	}
+	if !errors.IsNotFound(err) {
 		return State{}, err
 	}
-	return stateFromLease(&lease), nil
+	// Not migrated yet: read the pre-migration lease until the first
+	// MutateState moves it over.
+	legacy, err := l.getLegacyLease(ctx, targetNS, quotaName)
+	if err != nil || legacy == nil {
+		return State{}, err
+	}
+	return stateFromLease(legacy), nil
 }
 
 // MutateState applies fn to the current state and writes the result back,

@@ -53,7 +53,7 @@ func TestAutoMerge(t *testing.T) {
 
 	// Setup Locker with existing lock (PR ID 123)
 	locker := lock.NewLeaseLocker(fakeClient)
-	err := locker.AcquireLock(context.TODO(), nsName, quotaName, 123)
+	err := locker.MutateState(context.TODO(), nsName, quotaName, func(s *lock.State) { s.PRID = 123 })
 	g.Expect(err).ToNot(HaveOccurred())
 
 	// Helper to run reconcile
@@ -65,7 +65,7 @@ func TestAutoMerge(t *testing.T) {
 			s.PRID = 0
 			s.PRDirection = ""
 		})
-		g.Expect(locker.AcquireLock(context.TODO(), nsName, quotaName, 123)).To(Succeed())
+		g.Expect(locker.MutateState(context.TODO(), nsName, quotaName, func(s *lock.State) { s.PRID = 123 })).To(Succeed())
 
 		// Update Namespace Annotation
 		if ns.Annotations == nil {
@@ -113,8 +113,9 @@ func TestAutoMerge(t *testing.T) {
 
 	// Case 3: Global True, No Annotation, PR Clean -> Merge
 	t.Run("Auto-Merge Success", func(t *testing.T) {
-		fakeGit := runReconcile(true, "", &git.PRStatus{IsOpen: true, Mergeable: true, MergeableState: "clean", ChecksState: "success"})
+		fakeGit := runReconcile(true, "", &git.PRStatus{IsOpen: true, Mergeable: true, MergeableState: "clean", ChecksState: "success", HeadSHA: "checked-sha"})
 		g.Expect(fakeGit.MergedPRID).To(Equal(123))
+		g.Expect(fakeGit.MergedSHA).To(Equal("checked-sha"), "the merge must be pinned to the commit whose status was checked")
 	})
 
 	// Case 4: Global True, No Annotation, PR Dirty -> No Merge

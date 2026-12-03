@@ -143,7 +143,7 @@ On every reconcile the controller reads `quota.status.used` and records it in
 the current day's bucket (maximum per resource). The window is a ring over
 `windowDays` days, JSON-encoded in the annotation
 `resizer.io/observation-window` on the existing state Lease
-(`state-<namespace>-<quota>` in the controller namespace, see
+(`state-<namespace>.<quota>` in the controller namespace, see
 `ARCHITECTURE.md` 3.3).
 
 ```json

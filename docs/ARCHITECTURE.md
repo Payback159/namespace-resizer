@@ -199,7 +199,13 @@ The Leases live in the **controller's namespace** (e.g. `namespace-resizer-syste
 *Reason:* GitOps tools (ArgoCD/Flux) would prune Leases in the target namespace, since they are not defined in Git.
 
 **Naming convention:**
-`state-<target-namespace>-<quota-name>`
+`state-<target-namespace>.<quota-name>` — a namespace name cannot contain `.`,
+so the name is unambiguous. If it would exceed 253 characters, a hash
+(`state-<sha256 prefix>`) is used instead. Leases under the earlier name
+`state-<target-namespace>-<quota-name>` are read and migrated on the first
+write, but only when their `resizer.io/target-ns` and `resizer.io/quota`
+labels name exactly that quota: the old scheme let namespace `team-a` quota
+`compute` and namespace `team` quota `a-compute` share one Lease.
 
 **Workflow:**
 
@@ -263,30 +269,28 @@ On each reconcile loop (when a lock/PR exists) the controller checks the PR's st
 
 ### 3.5. Direction, Supersede and TTL
 
-Every PR the controller creates carries its direction in three places: the
-branch name, a GitHub label (`resizer/direction:grow` or
-`resizer/direction:shrink`), and the direction field on the state Lease
-(`resizer.io/pr-direction`). Direction has to survive so that orphan recovery
-(`FindOpenPR`) can classify a pull request it did not open itself — without it,
-an orphaned shrink PR could be adopted as a grow and potentially auto-merged.
+Every PR the controller creates carries its cluster and direction in its
+branch name, `resize/<cluster>/<direction>/<namespace>/<quota>/<timestamp>`,
+and the direction again on the state Lease (`resizer.io/pr-direction`). Title
+(`[<cluster>] Resize Quota …`) and body name the cluster as well, so reviewers
+can tell which instance opened a PR when several clusters share one
+repository. A GitHub label (`resizer/direction:grow` or
+`resizer/direction:shrink`) is attached for filtering only; no behaviour
+depends on it.
 
-**The branch name is the authoritative source.** New branches are named
-`resize/<direction>/<namespace>/<quota>/<timestamp>`. The branch is created in
-the same call as the pull request and cannot fail separately, so the direction
-cannot be lost the way a label can when attaching it fails. Because a
-Kubernetes namespace or quota name can never contain `/`, this shape is also
-unambiguous: it can never collide with a branch belonging to a different
+**The branch name is the authoritative source.** The branch is created in the
+same call as the pull request and cannot fail separately. `CLUSTER_NAME` must
+be a DNS-1123 subdomain and Kubernetes names cannot contain `/`, so the shape
+is unambiguous: it never collides with a branch of another cluster or another
 namespace/quota pair.
 
-**The label is the fallback**, for pull requests created before the branch
-encoding existed, and it is deliberately asymmetric in how it is read. A PR
-carrying no direction label at all counts as `grow` — this preserves the
-behaviour of PRs opened before the label existed. A PR carrying a label that is
-not exactly `grow` (an unknown value, a typo, several direction labels at once)
-counts as `shrink`. Labels are writable by anyone with repository access; a PR
-that already carries a label but is not unambiguously `grow` costs at worst one
-extra review round, whereas the alternative would be an unreviewed merge of a
-lowered limit.
+**Orphan recovery (`FindOpenPR`) only adopts this cluster's branches.** A PR
+whose Lease write was lost is found again by its branch prefix. Branches from
+before the cluster segment existed (`resize/<direction>/…` and the older
+`resize/<namespace>-<quota>-<ts>`) are never adopted: nothing in them says
+which cluster opened them, and adopting another cluster's PR let several
+instances update, merge and close each other's pull requests. PRs already
+recorded in a Lease keep being managed as before.
 
 **Auto-merge applies exclusively to `grow`**, regardless of
 `--enable-auto-merge` and the `resizer.io/auto-merge` annotation.

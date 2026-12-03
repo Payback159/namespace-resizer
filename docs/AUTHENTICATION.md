@@ -29,6 +29,7 @@ Using a GitHub App is more secure because it uses short-lived tokens and granula
 5.  **Permissions:**
     *   **Contents:** `Read & Write` (to read quotas and create branches/commits).
     *   **Pull Requests:** `Read & Write` (to create PRs).
+    *   **Commit statuses:** `Read-only` and **Checks:** `Read-only` (auto-merge waits for both commit statuses and check runs, e.g. GitHub Actions).
     *   **Metadata:** `Read-only` (mandatory).
 6.  **Create App**.
 
