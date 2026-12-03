@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"text/template"
@@ -665,17 +666,154 @@ func quotaDoc(docs []*yaml.Node, namespace, quotaName string) *yaml.Node {
 
 // applyChangesToYaml sets the given limits on ResourceQuota quotaName and
 // leaves every other document — including other quotas in the same file —
-// untouched. On any parse or encode problem it returns content unchanged.
+// untouched. It edits only the affected lines of the original text, so the
+// formatting and comments of everything else survive byte for byte; if that
+// is not possible (e.g. a flow-style mapping) it re-encodes the file. On any
+// parse or encode problem it returns content unchanged.
 func applyChangesToYaml(content, namespace, quotaName string, limits map[corev1.ResourceName]resource.Quantity) string {
 	nodes, err := parseYAMLDocs(content)
 	if err != nil {
 		return content
 	}
-	hardNode := mappingValue(mappingValue(quotaDoc(nodes, namespace, quotaName), "spec"), "hard")
-	if hardNode == nil || hardNode.Kind != yaml.MappingNode {
+	hardNode := quotaHard(nodes, namespace, quotaName)
+	if hardNode == nil {
 		return content
 	}
+	if patched, ok := patchQuotaLines(content, hardNode, limits); ok && quotaHasLimits(patched, namespace, quotaName, limits) {
+		return patched
+	}
+	return reencodeWithLimits(content, nodes, hardNode, limits)
+}
 
+func quotaHard(nodes []*yaml.Node, namespace, quotaName string) *yaml.Node {
+	hardNode := mappingValue(mappingValue(quotaDoc(nodes, namespace, quotaName), "spec"), "hard")
+	if hardNode == nil || hardNode.Kind != yaml.MappingNode {
+		return nil
+	}
+	return hardNode
+}
+
+// patchQuotaLines replaces the matching values in place and appends missing
+// keys after the last entry, indented like the first key. It reports false
+// when the mapping is not a plain block mapping of one-line scalars.
+func patchQuotaLines(content string, hardNode *yaml.Node, limits map[corev1.ResourceName]resource.Quantity) (string, bool) {
+	if hardNode.Style&yaml.FlowStyle != 0 || len(hardNode.Content) == 0 {
+		return "", false
+	}
+	for _, n := range hardNode.Content {
+		if n.Kind != yaml.ScalarNode || n.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
+			return "", false
+		}
+	}
+	lines := strings.Split(content, "\n")
+	var missing []string
+	for res, qty := range limits {
+		found := false
+		for i := 0; i+1 < len(hardNode.Content); i += 2 {
+			if !matchesResourceKey(hardNode.Content[i].Value, res) {
+				continue
+			}
+			found = true
+			v := hardNode.Content[i+1]
+			if v.Line < 1 || v.Line > len(lines) {
+				return "", false
+			}
+			line := []rune(lines[v.Line-1])
+			start := v.Column - 1
+			end := scalarEnd(line, start)
+			if end < 0 {
+				return "", false
+			}
+			lines[v.Line-1] = string(line[:start]) + `"` + qty.String() + `"` + string(line[end:])
+		}
+		if !found {
+			missing = append(missing, string(res)+`: "`+qty.String()+`"`)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing) // map order is random; keep PR diffs stable
+		indent := strings.Repeat(" ", hardNode.Content[0].Column-1)
+		last := hardNode.Content[len(hardNode.Content)-1].Line // 1-based, so it is the insert index
+		if last < 1 || last > len(lines) {
+			return "", false
+		}
+		added := make([]string, 0, len(missing))
+		for _, m := range missing {
+			added = append(added, indent+m)
+		}
+		lines = append(lines[:last], append(added, lines[last:]...)...)
+	}
+	return strings.Join(lines, "\n"), true
+}
+
+// scalarEnd returns the index just past the one-line scalar starting at
+// start: the closing quote for quoted scalars, otherwise the last non-blank
+// character before an inline comment or the end of the line. -1 if unsure.
+func scalarEnd(line []rune, start int) int {
+	if start < 0 || start >= len(line) {
+		return -1
+	}
+	if q := line[start]; q == '"' || q == '\'' {
+		for i := start + 1; i < len(line); i++ {
+			if q == '"' && line[i] == '\\' {
+				i++
+				continue
+			}
+			if line[i] == q {
+				if q == '\'' && i+1 < len(line) && line[i+1] == '\'' {
+					i++ // '' is an escaped quote in single-quoted scalars
+					continue
+				}
+				return i + 1
+			}
+		}
+		return -1
+	}
+	end := len(line)
+	for i := start; i < len(line); i++ {
+		if line[i] == '#' && i > start && (line[i-1] == ' ' || line[i-1] == '\t') {
+			end = i
+			break
+		}
+	}
+	for end > start && (line[end-1] == ' ' || line[end-1] == '\t' || line[end-1] == '\r') {
+		end--
+	}
+	if end == start {
+		return -1
+	}
+	return end
+}
+
+// quotaHasLimits re-parses patched content and checks that the quota carries
+// exactly the requested values, guarding the line-based edit.
+func quotaHasLimits(content, namespace, quotaName string, limits map[corev1.ResourceName]resource.Quantity) bool {
+	nodes, err := parseYAMLDocs(content)
+	if err != nil {
+		return false
+	}
+	hardNode := quotaHard(nodes, namespace, quotaName)
+	if hardNode == nil {
+		return false
+	}
+	for res, qty := range limits {
+		matched := false
+		for i := 0; i+1 < len(hardNode.Content); i += 2 {
+			if matchesResourceKey(hardNode.Content[i].Value, res) {
+				if hardNode.Content[i+1].Value != qty.String() {
+					return false
+				}
+				matched = true
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func reencodeWithLimits(content string, nodes []*yaml.Node, hardNode *yaml.Node, limits map[corev1.ResourceName]resource.Quantity) string {
 	for res, qty := range limits {
 		found := false
 		for i := 0; i+1 < len(hardNode.Content); i += 2 {

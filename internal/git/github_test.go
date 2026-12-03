@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"text/template"
 
@@ -497,4 +498,81 @@ func TestResolvePath_GitPathOverride(t *testing.T) {
 	got, err = provider.resolvePath("ns", nil)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(got).To(Equal("managed/c/ns"))
+}
+
+// A multi-document namespace file in the common kubectl style (sequences not
+// indented under their key). Only the quota value may change: re-indenting the
+// other documents made every resize PR touch unrelated RBAC and LimitRange lines.
+const namespaceFile = `apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-1
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: std-quota
+  namespace: demo-1
+spec:
+  hard:
+    limits.memory: 1Gi
+    requests.cpu: 500m   # team default
+    requests.storage: 1Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: std-limits
+spec:
+  limits:
+  - maxLimitRequestRatio:
+      memory: "1"
+    type: Pod
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: admin
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: User
+  name: someone@example.com
+`
+
+func TestApplyChangesToYaml_KeepsFormattingOfUntouchedLines(t *testing.T) {
+	g := NewWithT(t)
+	got := applyChangesToYaml(namespaceFile, "demo-1", "std-quota", map[corev1.ResourceName]resource.Quantity{
+		corev1.ResourceRequestsCPU: resource.MustParse("750m"),
+	})
+	want := strings.Replace(namespaceFile, `requests.cpu: 500m   # team default`, `requests.cpu: "750m"   # team default`, 1)
+	g.Expect(got).To(Equal(want))
+}
+
+func TestApplyChangesToYaml_AppendsMissingKeyWithSameIndent(t *testing.T) {
+	g := NewWithT(t)
+	got := applyChangesToYaml(namespaceFile, "demo-1", "std-quota", map[corev1.ResourceName]resource.Quantity{
+		corev1.ResourceLimitsCPU:    resource.MustParse("2"),
+		corev1.ResourceRequestsCPU:  resource.MustParse("750m"),
+		corev1.ResourceLimitsMemory: resource.MustParse("2Gi"),
+	})
+	want := strings.Replace(namespaceFile,
+		"    requests.cpu: 500m   # team default\n    requests.storage: 1Gi\n",
+		"    requests.cpu: \"750m\"   # team default\n    requests.storage: 1Gi\n    limits.cpu: \"2\"\n", 1)
+	want = strings.Replace(want, "limits.memory: 1Gi", `limits.memory: "2Gi"`, 1)
+	g.Expect(got).To(Equal(want))
+}
+
+func TestApplyChangesToYaml_FlowStyleStillUpdated(t *testing.T) {
+	g := NewWithT(t)
+	content := "kind: ResourceQuota\nmetadata:\n  name: q\nspec:\n  hard: {cpu: \"1\", pods: \"10\"}\n"
+	got := applyChangesToYaml(content, "default", "q", map[corev1.ResourceName]resource.Quantity{
+		corev1.ResourceCPU:          resource.MustParse("2"),
+		corev1.ResourceLimitsMemory: resource.MustParse("1Gi"),
+	})
+	docs, err := parseYAMLDocs(got)
+	g.Expect(err).NotTo(HaveOccurred())
+	hard := mappingValue(mappingValue(quotaDoc(docs, "default", "q"), "spec"), "hard")
+	g.Expect(mappingValue(hard, "cpu").Value).To(Equal("2"))
+	g.Expect(mappingValue(hard, "pods").Value).To(Equal("10"))
+	g.Expect(mappingValue(hard, "limits.memory").Value).To(Equal("1Gi"))
 }
