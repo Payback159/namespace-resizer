@@ -177,6 +177,7 @@ func (g *GitHubProvider) GetPRStatus(ctx context.Context, prID int) (*PRStatus, 
 		if err != nil {
 			return nil, fmt.Errorf("failed to list check runs for PR %d: %w", prID, err)
 		}
+		runs = latestCheckRuns(runs)
 		checksTotalCount = status.GetTotalCount() + len(runs)
 		checksState = combineChecks(status, runs)
 	}
@@ -207,6 +208,32 @@ func (g *GitHubProvider) listCheckRuns(ctx context.Context, sha string) ([]*gith
 		}
 		opts.Page = resp.NextPage
 	}
+}
+
+// latestCheckRuns keeps only the newest run (highest ID) per app and check
+// name, like GitHub's branch protection does. Re-runs and workflows with
+// cancel-in-progress leave superseded runs (often "cancelled") on the same
+// SHA; counting them would block auto-merge although the final run passed.
+// The input order is preserved for the runs that remain.
+func latestCheckRuns(runs []*github.CheckRun) []*github.CheckRun {
+	type key struct {
+		app  int64
+		name string
+	}
+	newest := make(map[key]int64, len(runs))
+	for _, run := range runs {
+		k := key{run.GetApp().GetID(), run.GetName()}
+		if id, ok := newest[k]; !ok || run.GetID() > id {
+			newest[k] = run.GetID()
+		}
+	}
+	latest := make([]*github.CheckRun, 0, len(newest))
+	for _, run := range runs {
+		if newest[key{run.GetApp().GetID(), run.GetName()}] == run.GetID() {
+			latest = append(latest, run)
+		}
+	}
+	return latest
 }
 
 // combineChecks folds commit statuses and check runs into one state:

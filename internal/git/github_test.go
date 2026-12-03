@@ -377,6 +377,35 @@ func TestUpdatePR(t *testing.T) {
 	g.Expect(err).ToNot(HaveOccurred())
 }
 
+func TestLatestCheckRuns(t *testing.T) {
+	run := func(id int64, appID int64, name, conclusion string) *github.CheckRun {
+		return &github.CheckRun{
+			ID: github.Ptr(id), Name: github.Ptr(name), App: &github.App{ID: github.Ptr(appID)},
+			Status: github.Ptr("completed"), Conclusion: github.Ptr(conclusion),
+		}
+	}
+	// A workflow with cancel-in-progress leaves superseded "cancelled" runs
+	// next to the final one; only the newest run per app and name counts.
+	runs := []*github.CheckRun{
+		run(3, 1, "eligibility", "success"),
+		run(1, 1, "eligibility", "cancelled"),
+		run(2, 1, "eligibility", "cancelled"),
+		run(4, 1, "lint", "success"),
+		run(5, 2, "lint", "failure"), // same name from another app is a separate check
+	}
+	got := latestCheckRuns(runs)
+	ids := make([]int64, 0, len(got))
+	for _, r := range got {
+		ids = append(ids, r.GetID())
+	}
+	if want := []int64{3, 4, 5}; fmt.Sprint(ids) != fmt.Sprint(want) {
+		t.Errorf("latestCheckRuns ids = %v, want %v", ids, want)
+	}
+	if state := combineChecks(&github.CombinedStatus{TotalCount: github.Ptr(0)}, latestCheckRuns(runs[:4])); state != ChecksStateSuccess {
+		t.Errorf("superseded cancelled runs: combineChecks = %q, want success", state)
+	}
+}
+
 func TestCombineChecks(t *testing.T) {
 	run := func(status, conclusion string) *github.CheckRun {
 		return &github.CheckRun{Status: github.Ptr(status), Conclusion: github.Ptr(conclusion)}
