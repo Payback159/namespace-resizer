@@ -419,9 +419,9 @@ spec:
 			shrinkNamespace = "e2e"
 			shrinkQuota     = "compute"
 		)
-		// The state Lease name follows the "state-<namespace>-<quota>"
+		// The state Lease name follows the "state-<namespace>.<quota>"
 		// convention from ARCHITECTURE.md 3.3.
-		shrinkLease := fmt.Sprintf("state-%s-%s", shrinkNamespace, shrinkQuota)
+		shrinkLease := fmt.Sprintf("state-%s.%s", shrinkNamespace, shrinkQuota)
 
 		It("should propose a shrink for an oversized quota", func() {
 			By("creating the target namespace")
