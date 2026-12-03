@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"text/template"
 
@@ -377,6 +378,35 @@ func TestUpdatePR(t *testing.T) {
 	g.Expect(err).ToNot(HaveOccurred())
 }
 
+func TestLatestCheckRuns(t *testing.T) {
+	run := func(id int64, appID int64, name, conclusion string) *github.CheckRun {
+		return &github.CheckRun{
+			ID: github.Ptr(id), Name: github.Ptr(name), App: &github.App{ID: github.Ptr(appID)},
+			Status: github.Ptr("completed"), Conclusion: github.Ptr(conclusion),
+		}
+	}
+	// A workflow with cancel-in-progress leaves superseded "cancelled" runs
+	// next to the final one; only the newest run per app and name counts.
+	runs := []*github.CheckRun{
+		run(3, 1, "eligibility", "success"),
+		run(1, 1, "eligibility", "cancelled"),
+		run(2, 1, "eligibility", "cancelled"),
+		run(4, 1, "lint", "success"),
+		run(5, 2, "lint", "failure"), // same name from another app is a separate check
+	}
+	got := latestCheckRuns(runs)
+	ids := make([]int64, 0, len(got))
+	for _, r := range got {
+		ids = append(ids, r.GetID())
+	}
+	if want := []int64{3, 4, 5}; fmt.Sprint(ids) != fmt.Sprint(want) {
+		t.Errorf("latestCheckRuns ids = %v, want %v", ids, want)
+	}
+	if state := combineChecks(&github.CombinedStatus{TotalCount: github.Ptr(0)}, latestCheckRuns(runs[:4])); state != ChecksStateSuccess {
+		t.Errorf("superseded cancelled runs: combineChecks = %q, want success", state)
+	}
+}
+
 func TestCombineChecks(t *testing.T) {
 	run := func(status, conclusion string) *github.CheckRun {
 		return &github.CheckRun{Status: github.Ptr(status), Conclusion: github.Ptr(conclusion)}
@@ -468,4 +498,81 @@ func TestResolvePath_GitPathOverride(t *testing.T) {
 	got, err = provider.resolvePath("ns", nil)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(got).To(Equal("managed/c/ns"))
+}
+
+// A multi-document namespace file in the common kubectl style (sequences not
+// indented under their key). Only the quota value may change: re-indenting the
+// other documents made every resize PR touch unrelated RBAC and LimitRange lines.
+const namespaceFile = `apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-1
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: std-quota
+  namespace: demo-1
+spec:
+  hard:
+    limits.memory: 1Gi
+    requests.cpu: 500m   # team default
+    requests.storage: 1Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: std-limits
+spec:
+  limits:
+  - maxLimitRequestRatio:
+      memory: "1"
+    type: Pod
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: admin
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: User
+  name: someone@example.com
+`
+
+func TestApplyChangesToYaml_KeepsFormattingOfUntouchedLines(t *testing.T) {
+	g := NewWithT(t)
+	got := applyChangesToYaml(namespaceFile, "demo-1", "std-quota", map[corev1.ResourceName]resource.Quantity{
+		corev1.ResourceRequestsCPU: resource.MustParse("750m"),
+	})
+	want := strings.Replace(namespaceFile, `requests.cpu: 500m   # team default`, `requests.cpu: "750m"   # team default`, 1)
+	g.Expect(got).To(Equal(want))
+}
+
+func TestApplyChangesToYaml_AppendsMissingKeyWithSameIndent(t *testing.T) {
+	g := NewWithT(t)
+	got := applyChangesToYaml(namespaceFile, "demo-1", "std-quota", map[corev1.ResourceName]resource.Quantity{
+		corev1.ResourceLimitsCPU:    resource.MustParse("2"),
+		corev1.ResourceRequestsCPU:  resource.MustParse("750m"),
+		corev1.ResourceLimitsMemory: resource.MustParse("2Gi"),
+	})
+	want := strings.Replace(namespaceFile,
+		"    requests.cpu: 500m   # team default\n    requests.storage: 1Gi\n",
+		"    requests.cpu: \"750m\"   # team default\n    requests.storage: 1Gi\n    limits.cpu: \"2\"\n", 1)
+	want = strings.Replace(want, "limits.memory: 1Gi", `limits.memory: "2Gi"`, 1)
+	g.Expect(got).To(Equal(want))
+}
+
+func TestApplyChangesToYaml_FlowStyleStillUpdated(t *testing.T) {
+	g := NewWithT(t)
+	content := "kind: ResourceQuota\nmetadata:\n  name: q\nspec:\n  hard: {cpu: \"1\", pods: \"10\"}\n"
+	got := applyChangesToYaml(content, "default", "q", map[corev1.ResourceName]resource.Quantity{
+		corev1.ResourceCPU:          resource.MustParse("2"),
+		corev1.ResourceLimitsMemory: resource.MustParse("1Gi"),
+	})
+	docs, err := parseYAMLDocs(got)
+	g.Expect(err).NotTo(HaveOccurred())
+	hard := mappingValue(mappingValue(quotaDoc(docs, "default", "q"), "spec"), "hard")
+	g.Expect(mappingValue(hard, "cpu").Value).To(Equal("2"))
+	g.Expect(mappingValue(hard, "pods").Value).To(Equal("10"))
+	g.Expect(mappingValue(hard, "limits.memory").Value).To(Equal("1Gi"))
 }
